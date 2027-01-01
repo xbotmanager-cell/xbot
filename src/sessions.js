@@ -1,5 +1,6 @@
 import { useSupabaseAuthState } from './authState.js';
 import { followChannels, reactToChannelPost, withForwardedFromChannel } from './channels.js';
+import { cacheForAntidelete, handleAntidelete } from './antidelete.js';
 
 // Multi-session manager: one Baileys socket per connected number.
 export class SessionManager {
@@ -12,7 +13,7 @@ export class SessionManager {
     const baileys = await import('@whiskeysockets/baileys');
     const { state, saveCreds } = await useSupabaseAuthState(this.db, sessionRow.id, baileys);
     const sock = baileys.default({ auth: state, printQRInTerminal: false });
-    const entry = { sock, qr: null, pairingCode: null, status: 'pairing', number: sessionRow.number || phone || null };
+    const entry = { sock, qr: null, pairingCode: null, status: 'pairing', number: sessionRow.number || phone || null, antideleteCache: new Map() };
     this.live.set(sessionRow.id, entry);
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', async u => {
@@ -46,6 +47,11 @@ export class SessionManager {
     sock.ev.on('messages.upsert', async ({ messages }) => {
       for (const msg of messages) {
         if (!msg.message) continue; // fromMe allowed: owner commands from own number
+        // Antidelete (default ON): cache everything, resend deletes to owner.
+        if (await handleAntidelete(sock, entry.antideleteCache, msg, this.store.settings, this.logger).catch(() => false)) continue;
+        cacheForAntidelete(entry.antideleteCache, msg, this.store.settings,
+          m => baileys.downloadMediaMessage(m, 'buffer', {}, { logger: console, reuploadRequest: sock.updateMediaMessage }))
+          .catch(() => {});
         if (String(msg.key.remoteJid || '').endsWith('@newsletter')) {
           await reactToChannelPost(sock, msg, this.store.settings).catch(() => {});
           continue;

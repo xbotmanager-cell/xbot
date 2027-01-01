@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { COMMANDS, countCommands, handleCommand } from '../src/commands.js';
+import { COMMANDS, countCommands, handleCommand, extractInteractiveCommand, buttonIdForCommand } from '../src/commands.js';
 
 const BOT = '255700000001@s.whatsapp.net';
 const USER = '255700000002@s.whatsapp.net';
@@ -58,7 +58,8 @@ function makeCtx(text, { sock = mockSock(), settings = { prefix: '.', bot_name: 
     ...rest,
   };
 }
-const lastText = sock => [...sock.sent].reverse().map(s => s.content.text || s.content.caption || '').find(Boolean) || '';
+const lastText = sock => [...sock.sent].reverse().map(s => s.content.text || s.content.caption || s.content.interactive?.body || '').find(Boolean) || '';
+const buttonsOf = content => content.interactive?.nativeFlow?.buttons || [];
 
 test('registry has 200+ unique real commands across categories', () => {
   assert.ok(countCommands() >= 200, `count=${countCommands()}`);
@@ -94,10 +95,19 @@ test('menu uses rounded box, bot name and categories; allmenu lists commands', a
   assert.match(menu, /GROUP/);
   assert.doesNotMatch(menu, /Follow our channel/);
   assert.doesNotMatch(menu, /whatsapp\.com\/channel/);
-  const menuMsg = sock.sent.at(-1).content;
+  const menuMsg = sock.sent.find(s => s.content.image).content;
   assert.ok(menuMsg.image?.length, 'menu sent with XBOT image');
   assert.equal(menuMsg.contextInfo.isForwarded, true);
   assert.equal(menuMsg.contextInfo.forwardingScore, 999);
+  const list = sock.sent.at(-1).content.list;
+  assert.ok(list, 'main menu sends category list');
+  const rows = list.sections.flatMap(sec => sec.rows);
+  for (const cat of ['general', 'ai', 'group', 'media', 'fun', 'tools', 'converters', 'math', 'clocks', 'search', 'owner']) {
+    assert.ok(rows.some(r => r.id === buttonIdForCommand(`menu ${cat}`)), `list missing ${cat}`);
+  }
+  assert.ok(rows.some(r => r.id === buttonIdForCommand('ping')), 'list missing Ping below categories');
+  assert.ok(rows.some(r => r.id === buttonIdForCommand('alive')), 'list missing Alive below categories');
+  assert.equal(sock.sent.at(-1).content.contextInfo.forwardingScore, 999);
 
   const sock2 = mockSock();
   await handleCommand(makeCtx('.allmenu', { sock: sock2 }));
@@ -264,8 +274,8 @@ test('sticker converts a quoted image via sendMessage sticker buffer', async () 
 test('qr sends an image when qrcode is installed, else a clear message', async () => {
   const sock = mockSock();
   await handleCommand(makeCtx('.qr https://example.com', { sock }));
-  const image = sock.sent.find(s => s.content.image);
-  if (image) assert.ok(Buffer.isBuffer(image.content.image));
+  const image = sock.sent.find(s => s.content.image || s.content.interactive?.header?.image);
+  if (image) assert.ok(Buffer.isBuffer(image.content.image || image.content.interactive.header.image));
   else assert.match(lastText(sock), /qrcode package not installed/);
 });
 
@@ -285,7 +295,7 @@ test('group admin: kick a mentioned member, mute, link, tagall', async () => {
   await handleCommand(makeCtx('.tagall meeting now', { sock, jid: GROUP }));
   const tag = sock.sent.at(-1);
   assert.equal(tag.content.mentions.length, 3);
-  assert.match(tag.content.text, /meeting now/);
+  assert.match(tag.content.interactive.body, /meeting now/);
 });
 
 test('group admin guard blocks non-admins and private chats', async () => {
@@ -315,7 +325,7 @@ test('owner commands: guard, setprefix persists, broadcast, restart guard', asyn
 
   const sock2 = mockSock();
   await handleCommand(makeCtx('!broadcast Hello groups', { sock: sock2, settings: { ...settings, prefix: '!' }, store }));
-  assert.ok(sock2.sent.some(s => s.jid === GROUP && s.content.text === 'Hello groups'));
+  assert.ok(sock2.sent.some(s => s.jid === GROUP && s.content.interactive?.body === 'Hello groups' && buttonsOf(s.content).length));
   assert.match(lastText(sock2), /sent to 1\/1/);
 
   const sock3 = mockSock();
@@ -336,7 +346,7 @@ test('owner commands: guard, setprefix persists, broadcast, restart guard', asyn
 test('ping, alive and botinfo reply', async () => {
   const sock = mockSock();
   await handleCommand(makeCtx('.ping', { sock }));
-  assert.match(sock.sent[0].content.text, /Pong/);
+  assert.match(sock.sent[0].content.interactive.body, /Pong/);
   await handleCommand(makeCtx('.alive', { sock }));
   assert.match(lastText(sock), /Online/);
   await handleCommand(makeCtx('.botinfo', { sock }));
@@ -357,4 +367,74 @@ test('every bot message is forwarded many times from the main channel', async ()
       assert.equal(s.content.contextInfo.forwardedNewsletterMessageInfo.newsletterName, 'XBOT', input);
     }
   }
+});
+
+test('buttons under every command reply: menu/ping/alive, repeat, copy, open link', async () => {
+  const cases = [
+    ['.dice', b => b[0].id === buttonIdForCommand('dice')],
+    ['.calc 2+2', b => b.some(x => x.id === buttonIdForCommand('menu tools')) && b.some(x => x.id === buttonIdForCommand('menu')) && b.some(x => x.id === buttonIdForCommand('ping'))],
+    ['.whoami', b => b.some(x => x.id === buttonIdForCommand('menu')) && b.some(x => x.id === buttonIdForCommand('ping')) && b.some(x => x.id === buttonIdForCommand('alive'))],
+    ['.alive', b => b.some(x => x.id === buttonIdForCommand('ping'))],
+    ['.help calc', b => b.length >= 3],
+    ['.uuid', b => b[0].type === 'cta_copy' && /[0-9a-f-]{36}/.test(b[0].code)],
+    ['.link', null], // group-only in private chat: error reply still has buttons
+  ];
+  for (const [input, check] of cases) {
+    const sock = mockSock();
+    await handleCommand(makeCtx(input, { sock }));
+    const withButtons = sock.sent.filter(s => buttonsOf(s.content).length);
+    assert.ok(withButtons.length, `${input} reply has buttons`);
+    for (const s of withButtons) assert.equal(s.content.contextInfo.forwardingScore, 999, input);
+    if (check) assert.ok(check(buttonsOf(withButtons.at(-1).content)), `${input} relevant buttons`);
+  }
+  // Link reply gets Open + Copy CTA buttons
+  const sock = mockSock();
+  await handleCommand(makeCtx('.link', { sock, jid: GROUP }));
+  const cta = buttonsOf(sock.sent.at(-1).content);
+  assert.equal(cta[0].type, 'cta_url');
+  assert.match(cta[0].url, /chat\.whatsapp\.com/);
+  assert.equal(cta[1].type, 'cta_copy');
+  // Sticker reply gets a button message under it
+  const sock2 = mockSock();
+  const contextInfo = { stanzaId: 'img1', participant: OTHER, quotedMessage: { imageMessage: { mimetype: 'image/jpeg' } } };
+  await handleCommand(makeCtx('.sticker', { sock: sock2, contextInfo }));
+  assert.ok(sock2.sent.some(s => s.content.sticker));
+  assert.ok(sock2.sent.some(s => buttonsOf(s.content).length), 'buttons under sticker');
+  // Category menu: image header + Menu/Ping/Alive buttons
+  const sock3 = mockSock();
+  await handleCommand(makeCtx('.menu group', { sock: sock3 }));
+  const cat = sock3.sent.at(-1).content;
+  assert.ok(cat.interactive.header.image?.length);
+  assert.deepEqual(buttonsOf(cat).map(b => b.id),
+    [buttonIdForCommand('menu'), buttonIdForCommand('ping'), buttonIdForCommand('alive')]);
+});
+
+test('tapped button/list ids run their command; mode private/public owner only', async () => {
+  const id = buttonIdForCommand('menu group');
+  for (const message of [
+    { templateButtonReplyMessage: { selectedId: id } },
+    { buttonsResponseMessage: { selectedButtonId: id } },
+    { listResponseMessage: { singleSelectReply: { selectedRowId: id } } },
+    { interactiveResponseMessage: { nativeFlowResponseMessage: { paramsJson: JSON.stringify({ id }) } } },
+    { viewOnceMessage: { message: { listResponseMessage: { singleSelectReply: { selectedRowId: id } } } } },
+  ]) assert.equal(extractInteractiveCommand({ message }), '.menu group');
+
+  const settings = { prefix: '.', bot_name: 'XBOT', owner_numbers: ['255700000002'] };
+  const store = { async setSetting(k, v) { settings[k] = v; } };
+  const sock = mockSock();
+  await handleCommand(makeCtx('.mode private', { sock, settings, store }));
+  assert.equal(settings.mode, 'private');
+  // Non-owner blocked in private mode, owner still works
+  const sock2 = mockSock();
+  assert.equal(await handleCommand(makeCtx('.ping', { sock: sock2, sender: OTHER, settings,
+    session: { number: '255700000009', status: 'connected' } })), false);
+  assert.equal(sock2.sent.length, 0);
+  await handleCommand(makeCtx('.mode public', { sock, settings, store }));
+  assert.equal(settings.mode, 'public');
+  // Non-owner cannot change mode
+  const sock3 = mockSock();
+  await handleCommand(makeCtx('.mode private', { sock: sock3, sender: OTHER, settings,
+    session: { number: '255700000009', status: 'connected' } }));
+  assert.match(lastText(sock3), /owner only/i);
+  assert.equal(settings.mode, 'public');
 });

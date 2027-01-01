@@ -3,7 +3,7 @@ import { Supabase } from './supabase.js';
 import { Store } from './store.js';
 import { SessionManager } from './sessions.js';
 import { createServer } from './server.js';
-import { handleCommand } from './commands.js';
+import { handleCommand, extractInteractiveCommand } from './commands.js';
 
 const cfg = loadConfig();
 const db = new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
@@ -14,8 +14,10 @@ const sessions = new SessionManager({
   db, store, settings: store.settings,
   onMessage: async ({ sock, msg, session, account }) => {
     const jid = msg.key.remoteJid;
-    const text = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
     const prefix = store.settings.prefix || '.';
+    // Tapped button/list row runs its command, same as typing it.
+    const text = extractInteractiveCommand(msg, prefix)
+      || msg.message.conversation || msg.message.extendedTextMessage?.text || '';
     if (!text.startsWith(prefix)) return;
     const [cmd, ...args] = text.slice(prefix.length).trim().split(/\s+/);
     await handleCommand({ sock, msg, jid, sender: msg.key.participant || jid, cmd: cmd.toLowerCase(),

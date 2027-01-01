@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { withForwardedFromChannel } from './channels.js';
 
 const STARTED_AT = Date.now();
-const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50 };
+const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: true, antidelete: true };
 const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Owner'];
 
 // In-memory state (games, warnings). Settings/toggles/bans persist via ctx.store when present.
@@ -41,8 +41,114 @@ const isGroup = ctx => String(ctx.jid || '').endsWith('@g.us');
 // Every bot message carries forwarded-from-channel context
 // (isForwarded + forwardingScore 999 + forwardedNewsletterMessageInfo),
 // so WhatsApp shows "Forwarded many times" + "View channel".
-const send = (ctx, content) =>
-  ctx.sock.sendMessage(ctx.jid, withForwardedFromChannel(ctx.settings || {}, content), { quoted: ctx.msg });
+// ---------- buttons on every command reply ----------
+// Baileys 7.3 nativeFlow: quick_reply (up to 10) OR CTA url/copy (up to 3).
+// IDs encode the command to run when tapped: xbot:cmd:<url-encoded command>.
+export const buttonIdForCommand = command => `xbot:cmd:${encodeURIComponent(command)}`;
+export function commandFromButtonId(id, prefix = '.') {
+  const m = String(id || '').match(/^xbot:cmd:(.+)$/);
+  if (!m) return null;
+  try { const c = decodeURIComponent(m[1]).trim(); return c ? `${prefix}${c}` : null; } catch { return null; }
+}
+// Read a tapped button/list row from an incoming message (all reply shapes,
+// including viewOnce/ephemeral wrappers). Returns e.g. ".menu group".
+export function extractInteractiveCommand(msg, prefix = '.') {
+  const seen = new Set();
+  const walk = node => {
+    if (!node || typeof node !== 'object' || seen.has(node)) return null;
+    seen.add(node);
+    const id = node.templateButtonReplyMessage?.selectedId
+      || node.buttonsResponseMessage?.selectedButtonId
+      || node.listResponseMessage?.singleSelectReply?.selectedRowId;
+    if (id) return id;
+    const params = node.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson;
+    if (params) { try { const parsed = JSON.parse(params); if (parsed?.id) return parsed.id; } catch { /* ignore */ } }
+    for (const v of Object.values(node)) { const hit = walk(v); if (hit) return hit; }
+    return null;
+  };
+  return commandFromButtonId(walk(msg?.message || msg), prefix);
+}
+const quickButton = (command, text) => ({ type: 'quick_reply', id: buttonIdForCommand(command), text });
+const buttonsEnabled = ctx => setting(ctx, 'buttonsEnabled', true) !== false && setting(ctx, 'buttons_enabled', true) !== false;
+// Relevant buttons for a reply: open/copy for links and codes, repeat/menu
+// actions for games and categories, Menu/Ping/Alive everywhere else.
+export function relevantButtons(ctx, text = '') {
+  const cmd = ctx.cmdName || '';
+  const url = String(text).match(/https?:\/\/[^\s)]+/)?.[0];
+  if (url && !/^(menu|allmenu|help)$/.test(cmd)) {
+    return [
+      { type: 'cta_url', text: '🔗 Open link', url },
+      { type: 'cta_copy', text: '📋 Copy link', code: url },
+    ];
+  }
+  const copyCmds = { uuid: /[0-9a-f]{8}-[0-9a-f-]{27,}/i, password: /🔐\s*(\S+)/, sha256: /\b[0-9a-f]{64}\b/i,
+    md5: /\b[0-9a-f]{32}\b/i, base64: /\b[A-Za-z0-9+/]{8,}={0,2}\b/, myjid: /JID:\s*(\S+)/, chatid: /JID:\s*(\S+)/ };
+  if (copyCmds[cmd]) {
+    const m = String(text).match(copyCmds[cmd]);
+    const code = m?.[1] || m?.[0];
+    if (code) return [{ type: 'cta_copy', text: '📋 Copy', code }];
+  }
+  const repeat = { dice: '🎲 Dice again', coin: '🪙 Flip again', slots: '🎰 Spin again', joke: '😂 Another joke',
+    quote: '💬 Another quote', fact: '💡 Another fact', truth: '🤫 Truth', dare: '🔥 Dare', meme: '😂 More memes',
+    cat: '🐱 More cats', dog: '🐶 More dogs', trivia: '🧠 Trivia', riddle: '🤔 Riddle', mathquiz: '🧮 Math quiz' };
+  if (repeat[cmd]) return [quickButton(cmd, repeat[cmd]), quickButton('menu', '📋 Menu'), quickButton('ping', '🏓 Ping')];
+  if (cmd === 'ping') return [quickButton('menu', '📋 Menu'), quickButton('alive', '🟢 Alive'), quickButton('allmenu', '📚 All menu')];
+  if (cmd === 'alive') return [quickButton('menu', '📋 Menu'), quickButton('ping', '🏓 Ping'), quickButton('allmenu', '📚 All menu')];
+  const cat = COMMANDS.find(c => c.name === cmd)?.category;
+  if (cat === 'AI') return [quickButton('menu ai', '🤖 AI menu'), quickButton('menu', '📋 Menu'), quickButton('ping', '🏓 Ping')];
+  if (cat === 'Group') return [quickButton('groupinfo', '👥 Group info'), quickButton('admins', '👑 Admins'), quickButton('menu', '📋 Menu')];
+  if (cat === 'Owner') return [quickButton('menu owner', '👑 Owner menu'), quickButton('mode', '🔀 Mode'), quickButton('menu', '📋 Menu')];
+  if (cat && cat !== 'General') return [quickButton(`menu ${cat.split(' ')[0].toLowerCase()}`, `📂 ${cat.split(' ')[0]} menu`), quickButton('menu', '📋 Menu'), quickButton('ping', '🏓 Ping')];
+  return [quickButton('menu', '📋 Menu'), quickButton('ping', '🏓 Ping'), quickButton('alive', '🟢 Alive')];
+}
+function withButtons(ctx, content) {
+  if (!buttonsEnabled(ctx) || content.noButtons || content.delete || content.react || content.interactive || content.list) return content;
+  const { noButtons, ...rest } = content;
+  const footer = `${botName(ctx)} · ${setting(ctx, 'siteDomain', 'xbot.lupinverse.site')}`;
+  if (typeof rest.text === 'string') {
+    const { text, ...extra } = rest;
+    return { ...extra, interactive: { body: text, footer, nativeFlow: { buttons: relevantButtons(ctx, text) } } };
+  }
+  const mediaKind = rest.image ? 'image' : rest.video ? 'video' : null;
+  if (mediaKind) {
+    const { caption = '', mentions, ...extra } = rest;
+    const media = extra[mediaKind]; delete extra[mediaKind];
+    return { ...extra, ...(mentions ? { mentions } : {}),
+      interactive: { header: { [mediaKind]: media }, body: caption || botName(ctx), footer,
+        nativeFlow: { buttons: relevantButtons(ctx, caption) } } };
+  }
+  return rest;
+}
+async function sendRaw(ctx, content, jid = ctx.jid) {
+  return ctx.sock.sendMessage(jid, withForwardedFromChannel(ctx.settings || {}, content), { quoted: jid === ctx.jid ? ctx.msg : undefined });
+}
+// Every bot reply gets buttons. If WhatsApp rejects the interactive form,
+// fall back to the plain message so the reply still arrives.
+const send = async (ctx, content) => {
+  const buttoned = withButtons(ctx, content);
+  try {
+    const sent = await sendRaw(ctx, buttoned);
+    // Sticker/poll/audio/document cannot carry buttons: add a small
+    // Menu/Ping/Alive button message right under them.
+    if (!buttoned.interactive && !buttoned.list && buttonsEnabled(ctx) && !content.delete && !content.react && !content.noButtons) {
+      await sendRaw(ctx, { interactive: { body: botName(ctx), footer: setting(ctx, 'siteDomain', 'xbot.lupinverse.site'),
+        nativeFlow: { buttons: relevantButtons(ctx, '') } } }).catch(() => {});
+    }
+    return sent;
+  } catch (e) {
+    if (buttoned === content) throw e;
+    const { noButtons, ...plain } = content;
+    return sendRaw(ctx, plain);
+  }
+};
+// Buttons for a message to another chat (broadcast): Menu / Ping / Alive.
+export async function sendWithButtons(ctx, jid, text) {
+  const content = buttonsEnabled(ctx)
+    ? { interactive: { body: text, footer: botName(ctx), nativeFlow: { buttons: relevantButtons({ ...ctx, cmdName: '' }, text) } } }
+    : { text };
+  try { return await sendRaw(ctx, content, jid); }
+  catch { return sendRaw(ctx, { text }, jid); }
+}
 const reply = (ctx, text, extra = {}) => send(ctx, { text, ...extra });
 const usage = (ctx, u) => reply(ctx, `Usage: ${prefixOf(ctx)}${u}`);
 const fail = (ctx, text) => reply(ctx, `❌ ${text}`);
@@ -252,19 +358,55 @@ function menuImage() {
   }
   return menuImageCache;
 }
-// Menu as XBOT image + clean caption, forwarded-from-channel context.
-export async function sendMenu(ctx, text) {
+// Main menu list: every category + Ping/Alive below. Tapping a row runs it.
+export function menuListContent(ctx) {
+  return { list: {
+    title: `${botName(ctx)} Menu`,
+    body: 'Choose a menu 👇',
+    footer: setting(ctx, 'siteDomain', 'xbot.lupinverse.site'),
+    buttonText: '📋 Open menu',
+    sections: [
+      { title: 'Categories', rows: CATEGORIES.map(cat => ({
+        id: buttonIdForCommand(`menu ${cat.split(' ')[0].toLowerCase()}`),
+        title: `${CATEGORY_ICONS[cat] || '✦'} ${cat}`,
+        description: `${inCategory(cat).length} commands`,
+      })) },
+      { title: 'Quick', rows: [
+        { id: buttonIdForCommand('ping'), title: '🏓 Ping', description: 'Check speed' },
+        { id: buttonIdForCommand('alive'), title: '🟢 Alive', description: 'Check the bot is online' },
+        { id: buttonIdForCommand('allmenu'), title: '📚 All menu', description: 'Every command' },
+      ] },
+    ],
+  } };
+}
+// Menu as XBOT image + INFO BOT caption, then the category list (main menu)
+// or Menu/Ping/Alive buttons (category menu). Forwarded-from-channel context.
+export async function sendMenu(ctx, text, { main = false } = {}) {
   const img = menuImage();
   const mentions = userPart(ctx.sender) ? [toJid(ctx.sender)] : undefined;
-  if (img) return send(ctx, { image: img, caption: text, mentions });
-  return send(ctx, { text, mentions });
+  if (main) {
+    if (img) await sendRaw(ctx, { image: img, caption: text, mentions });
+    else await sendRaw(ctx, { text, mentions });
+    if (!buttonsEnabled(ctx)) return;
+    try { return await sendRaw(ctx, { ...menuListContent(ctx), mentions }); }
+    catch { return; } // menu image already delivered; list is a bonus
+  }
+  const buttons = [quickButton('menu', '📋 Menu'), quickButton('ping', '🏓 Ping'), quickButton('alive', '🟢 Alive')];
+  if (!buttonsEnabled(ctx)) return sendRaw(ctx, img ? { image: img, caption: text, mentions } : { text, mentions });
+  const content = { mentions, interactive: {
+    ...(img ? { header: { image: img } } : {}), body: text,
+    footer: setting(ctx, 'siteDomain', 'xbot.lupinverse.site'),
+    nativeFlow: { buttons },
+  } };
+  try { return await sendRaw(ctx, content); }
+  catch { return sendRaw(ctx, img ? { image: img, caption: text, mentions } : { text, mentions }); }
 }
 
 // ---------- General ----------
 def('General', 'menu', 'Show the main menu, or one category', 'menu [category]', async ctx => {
   const wanted = (ctx.argText || '').toLowerCase();
   const cat = CATEGORIES.find(c => c.toLowerCase() === wanted || c.split(' ')[0].toLowerCase() === wanted);
-  return sendMenu(ctx, cat ? categoryMenu(ctx, cat) : mainMenu(ctx));
+  return sendMenu(ctx, cat ? categoryMenu(ctx, cat) : mainMenu(ctx), { main: !cat });
 }, ['start']);
 def('General', 'allmenu', 'Show every command', 'allmenu', async ctx => {
   const p = prefixOf(ctx);
@@ -1490,7 +1632,7 @@ def('Owner', 'broadcast', 'Send a message to all groups', 'broadcast <message>',
   if (!targets.length) return fail(ctx, 'This number is not in any group yet.');
   let sent = 0;
   for (const jid of targets) {
-    try { await ctx.sock.sendMessage(jid, withForwardedFromChannel(ctx.settings || {}, { text: ctx.argText })); sent += 1; } catch { /* skip failed group */ }
+    try { await sendWithButtons(ctx, jid, ctx.argText); sent += 1; } catch { /* skip failed group */ }
     await sleep(Number(setting(ctx, 'broadcastDelayMs', 300)) || 0);
   }
   return reply(ctx, `📢 Broadcast sent to ${sent}/${targets.length} group(s).`);
@@ -1500,7 +1642,7 @@ def('Owner', 'broadcastto', 'Send a message to one number/chat', 'broadcastto <n
   const [target, ...rest] = ctx.args;
   if (!target || !rest.length) return usage(ctx, 'broadcastto <number> <message>');
   try {
-    await ctx.sock.sendMessage(toJid(target), withForwardedFromChannel(ctx.settings || {}, { text: rest.join(' ') }));
+    await sendWithButtons(ctx, toJid(target), rest.join(' '));
     return reply(ctx, `✅ Sent to ${target}.`);
   } catch { return fail(ctx, 'Could not send to that number.'); }
 });
@@ -1632,12 +1774,31 @@ def('Owner', 'removepp', 'Remove the bot profile picture', 'removepp', async ctx
   try { await ctx.sock.removeProfilePicture(ctx.sock.user.id); return reply(ctx, '✅ Profile picture removed.'); }
   catch { return fail(ctx, 'Could not remove the profile picture.'); }
 });
-def('Owner', 'mode', 'Public mode (everyone) or self mode (owner only)', 'mode public|self', async ctx => {
+def('Owner', 'mode', 'Public mode (everyone) or private mode (owner only)', 'mode public|private', async ctx => {
   if (!(await requireOwner(ctx))) return;
-  const mode = (ctx.args[0] || '').toLowerCase();
-  if (!['public', 'self'].includes(mode)) return reply(ctx, `Mode: ${setting(ctx, 'mode', 'public')}\nUsage: ${prefixOf(ctx)}mode public|self`);
+  const wanted = (ctx.args[0] || '').toLowerCase();
+  const mode = wanted === 'self' ? 'private' : wanted;
+  if (!['public', 'private'].includes(mode)) {
+    const current = setting(ctx, 'mode', 'public') === 'self' ? 'private' : setting(ctx, 'mode', 'public');
+    return reply(ctx, `Mode: ${current}\nUsage: ${prefixOf(ctx)}mode public|private`);
+  }
   await saveSetting(ctx, 'mode', mode);
-  return reply(ctx, `✅ Mode: ${mode}${mode === 'self' ? ' (only owner commands work)' : ''}`);
+  return reply(ctx, `✅ Mode: ${mode}${mode === 'private' ? ' (only owner commands work)' : ' (everyone can use the bot)'}`);
+});
+def('Owner', 'antidelete', 'Deleted messages resent to owner number on/off (default ON)', 'antidelete on|off', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const arg = (ctx.args[0] || '').toLowerCase();
+  const on = setting(ctx, 'antidelete', true) !== false;
+  if (!['on', 'off'].includes(arg)) return reply(ctx, `Antidelete: ${on ? 'ON' : 'OFF'}\nDeleted message/video/image/audio/document/status is resent to the paired number.\nUsage: ${prefixOf(ctx)}antidelete on|off`);
+  await saveSetting(ctx, 'antidelete', arg === 'on');
+  return reply(ctx, `✅ Antidelete: ${arg.toUpperCase()}`);
+});
+def('Owner', 'buttons', 'Buttons under every reply on/off', 'buttons on|off', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const arg = (ctx.args[0] || '').toLowerCase();
+  if (!['on', 'off'].includes(arg)) return reply(ctx, `Buttons: ${buttonsEnabled(ctx) ? 'ON' : 'OFF'}\nUsage: ${prefixOf(ctx)}buttons on|off`);
+  await saveSetting(ctx, 'buttons_enabled', arg === 'on');
+  return reply(ctx, `✅ Buttons: ${arg.toUpperCase()}`);
 });
 def('Owner', 'autoread', 'Auto-read incoming messages on/off', 'autoread on|off', async ctx => {
   if (!(await requireOwner(ctx))) return;
@@ -1692,7 +1853,7 @@ export async function handleCommand(ctx) {
 
   // Self mode + bans (owner always passes).
   if (!isOwner(ctx)) {
-    if (setting(ctx, 'mode', 'public') === 'self') return false;
+    if (['private', 'self'].includes(setting(ctx, 'mode', 'public'))) return false;
     const banned = setting(ctx, 'bannedNumbers', []) || [];
     if (banned.some(n => userPart(n) === userPart(ctx.sender))) {
       await fail(ctx, 'You are banned from using this bot.').catch(() => {});

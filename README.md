@@ -1,6 +1,6 @@
 # XBOT Platform
 
-WhatsApp bot platform: multi-session Baileys bot (324 commands) + pairing website
+WhatsApp bot platform: multi-session Baileys bot (326 commands) + pairing website
 (xbot.lupinverse.site) in Swahili, monochrome xmonitor style.
 
 ## How it works
@@ -14,6 +14,14 @@ WhatsApp bot platform: multi-session Baileys bot (324 commands) + pairing websit
 - After payment: 3D receipt page (tilt + foil), paid number remembered on the
   account (`paid_number`, run `sql/002_paid_number.sql` on existing DB) and
   prefilled next time; account also recoverable by that number.
+- Buttons (Baileys 7.3.0 nativeFlow): `.menu` sends XBOT image + INFO BOT
+  caption, then a list to choose a category menu, with Ping/Alive below.
+  EVERY command reply carries relevant buttons: Menu/Ping/Alive, category
+  menu, repeat (dice/joke/...), Open link + Copy link for links, Copy for
+  codes (uuid/password/hash). Tapping a button/list row runs that command.
+  Owner: `.mode public|private`, `.buttons on|off`, `.antidelete on|off`
+  (antidelete ON by default: deleted message/video/image/audio/document/
+  status is resent to the paired/owner number with sender/chat info).
 - Menu: XBOT image + INFO BOT tree caption (OWNER MICKNELLA, version, real
   command count, prefix, today, date, uptime, runtime) + categories tree.
   No follow-channel text under the menu. EVERY bot message carries
