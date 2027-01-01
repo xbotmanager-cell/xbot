@@ -2,6 +2,7 @@ import { useSupabaseAuthState } from './authState.js';
 import { followChannels, reactToChannelPost, withForwardedFromChannel } from './channels.js';
 import { cacheForAntidelete, handleAntidelete } from './antidelete.js';
 import { normalizePhone, pairingErrorMessage, isRetryablePairingError, INVALID_PHONE_MSG } from './phone.js';
+import { claimMessage, isFreshMessage } from './dedupe.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -184,25 +185,14 @@ export class SessionManager {
         if (u.action === 'remove' && st.group_goodbye?.[u.id]) await sock.sendMessage(u.id, withForwardedFromChannel(st, { text: `Goodbye @${who.split('@')[0]}`, mentions: [who] })).catch(()=>{});
       }
     });
-    sock.ev.on('messages.upsert', async ({ messages }) => {
+    sock.ev.on('messages.upsert', ({ messages, type }) => {
+      // Fast path: process in parallel, never queue behind another message.
       for (const msg of messages) {
         if (!msg.message) continue; // fromMe allowed: owner commands from own number
-        // Antidelete (default ON): cache everything, resend deletes to owner.
-        if (await handleAntidelete(sock, entry.antideleteCache, msg, this.store.settings, this.logger).catch(() => false)) continue;
-        cacheForAntidelete(entry.antideleteCache, msg, this.store.settings,
-          m => baileys.downloadMediaMessage(m, 'buffer', {}, { logger: console, reuploadRequest: sock.updateMediaMessage }))
-          .catch(() => {});
-        if (String(msg.key.remoteJid || '').endsWith('@newsletter')) {
-          await reactToChannelPost(sock, msg, this.store.settings).catch(() => {});
-          continue;
-        }
-        const account = await this.store.accountById(sessionRow.account_id).catch(() => null);
-        const txt0 = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
-        if (this.store.settings.group_antilink?.[msg.key.remoteJid] && /https?:\/\//i.test(txt0) && !msg.key.fromMe) {
-          await sock.sendMessage(msg.key.remoteJid, { delete: msg.key }).catch(()=>{}); continue;
-        }
-        if (!account || !this.store.isActive(account)) continue; // trial/payment gate
-        await this.onMessage({ sock, msg, session: sessionRow, account }).catch(e => this.logger.error(e));
+        if (!isFreshMessage(msg, type)) continue; // history sync / old: ignore
+        if (!claimMessage(sessionRow.id, msg, this.db)) continue; // dedupe
+        this.handleIncoming(sock, entry, sessionRow, baileys, msg)
+          .catch(e => this.logger.error(e));
       }
     });
 
@@ -247,6 +237,30 @@ export class SessionManager {
     for (const row of rows || []) await this.start(row).catch(e => this.logger.error(e));
     return (rows || []).length;
   }
+  async handleIncoming(sock, entry, sessionRow, baileys, msg) {
+    if (await handleAntidelete(sock, entry.antideleteCache, msg, this.store.settings, this.logger).catch(() => false)) return;
+    cacheForAntidelete(entry.antideleteCache, msg, this.store.settings,
+      m => baileys.downloadMediaMessage(m, 'buffer', {}, { logger: console, reuploadRequest: sock.updateMediaMessage }))
+      .catch(() => {});
+    if (String(msg.key.remoteJid || '').endsWith('@newsletter')) {
+      await reactToChannelPost(sock, msg, this.store.settings).catch(() => {});
+      return;
+    }
+    const txt0 = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+    if (this.store.settings.group_antilink?.[msg.key.remoteJid] && /https?:\/\//i.test(txt0) && !msg.key.fromMe) {
+      await sock.sendMessage(msg.key.remoteJid, { delete: msg.key }).catch(() => {});
+      return;
+    }
+    // Account cached per session (60s): no Supabase query per message.
+    if (!entry._account || Date.now() - (entry._accountAt || 0) > 60000) {
+      entry._account = await this.store.accountById(sessionRow.account_id).catch(() => null);
+      entry._accountAt = Date.now();
+    }
+    const account = entry._account;
+    if (!account || !this.store.isActive(account)) return; // trial/payment gate
+    await this.onMessage({ sock, msg, session: sessionRow, account });
+  }
+
   async followChannelsFor(entry) {
     const results = await followChannels(entry.sock, this.store.settings, this.logger);
     // Persist every resolved channel JID/name in Supabase (main + admin-added),

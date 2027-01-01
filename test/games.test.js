@@ -117,3 +117,20 @@ test('client implements every game', () => {
     'function snake', 'function memory', 'function mines', 'function slots',
     'function roulette', 'function blackjack']) assert.ok(js.includes(fn), fn);
 });
+
+test('dedupe: same message once, history/old ignored; menu vertical', async () => {
+  const { claimMessage, isFreshMessage, _resetDedupe } = await import('../src/dedupe.js');
+  const { categoryMenu } = await import('../src/commands.js');
+  _resetDedupe();
+  const msg = { key: { remoteJid: USER, id: 'abc' }, messageTimestamp: Math.floor(Date.now() / 1000) };
+  assert.equal(claimMessage('s1', msg), true);
+  assert.equal(claimMessage('s1', msg), false);
+  assert.equal(claimMessage('s2', msg), true);
+  assert.equal(isFreshMessage(msg, 'notify'), true);
+  assert.equal(isFreshMessage(msg, 'append'), false);
+  assert.equal(isFreshMessage({ messageTimestamp: 1000 }, 'notify'), false);
+  const menu = categoryMenu({ settings: {}, prefix: '.' }, 'AI');
+  assert.match(menu, /𖣘 ➤ \.ai\n/);
+  assert.match(menu, /𖣘 ➤ \.ask\n/);
+  assert.doesNotMatch(menu, /· \./);
+});

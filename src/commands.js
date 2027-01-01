@@ -313,9 +313,9 @@ const CATEGORY_ICONS = { General:'🌐', AI:'🤖', Group:'👥', Media:'🎬', 
   Tools:'🛠️', Converters:'🔄', Math:'🧮', Clocks:'🕐', 'Search & Info':'🔎', Owner:'👑' };
 export function categoryMenu(ctx, cat) {
   const p = prefixOf(ctx);
-  const lines = wrapNames(inCategory(cat).map(c => `${p}${c.name}`), 34);
+  // Vertical: one command per line (.ask / .ai / .roast), never horizontal dots.
   return treeBox(`${CATEGORY_ICONS[cat] || '✦'} ${String(cat).toUpperCase()}`, [
-    ...lines.map(l => `𖣘 ➤ ${l}`),
+    ...inCategory(cat).map(c => `𖣘 ➤ ${p}${c.name}`),
     '',
     treeRow('HELP', `${p}help <command>`),
     treeRow('BACK', `${p}menu`),
@@ -1919,11 +1919,8 @@ def('Owner', 'broadcast', 'Send a message to all groups', 'broadcast <message>',
   const limit = Number(setting(ctx, 'broadcastLimit', 50)) || 50;
   const targets = groups.slice(0, limit);
   if (!targets.length) return fail(ctx, 'This number is not in any group yet.');
-  let sent = 0;
-  for (const jid of targets) {
-    try { await sendWithButtons(ctx, jid, ctx.argText); sent += 1; } catch { /* skip failed group */ }
-    await sleep(Number(setting(ctx, 'broadcastDelayMs', 300)) || 0);
-  }
+  const results = await Promise.allSettled(targets.map(jid => sendWithButtons(ctx, jid, ctx.argText)));
+  const sent = results.filter(r => r.status === 'fulfilled').length;
   return reply(ctx, `📢 Broadcast sent to ${sent}/${targets.length} group(s).`);
 }, ['bc']);
 def('Owner', 'broadcastto', 'Send a message to one number/chat', 'broadcastto <number> <message>', async ctx => {

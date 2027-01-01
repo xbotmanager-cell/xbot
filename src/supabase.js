@@ -32,7 +32,7 @@ export class Supabase {
         lastErr = e;
         const retryable = !e.status || e.status === 429 || e.status >= 500;
         if (!retryable) throw e;
-        if (attempt < 4) await new Promise(r => setTimeout(r, attempt * 1000));
+        if (attempt < 4) await new Promise(r => setTimeout(r, attempt * 200));
       }
     }
     throw lastErr;
