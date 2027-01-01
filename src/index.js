@@ -4,11 +4,13 @@ import { Store } from './store.js';
 import { SessionManager } from './sessions.js';
 import { createServer } from './server.js';
 import { handleCommand, extractInteractiveCommand } from './commands.js';
+import { loadProcessed } from './dedupe.js';
 
 const cfg = loadConfig();
 const db = new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
 const store = new Store(db);
-await store.loadSettings();
+await store.loadSettings(); // Supabase only; fail fast if unreachable
+await loadProcessed(db).catch(e => console.error('processed preload', e.message));
 
 const sessions = new SessionManager({
   db, store, settings: store.settings,

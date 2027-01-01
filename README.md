@@ -6,7 +6,17 @@ WhatsApp bot platform: multi-session Baileys bot (369 commands) + pairing websit
 ## How it works
 - Visitor opens website: account created automatically (no Google/email login),
   remembered in Supabase by device fingerprint + recovery code (survives cookie clear).
-- Free trial days (default 3, admin editable), then pay HarakaPay Tanzania only.
+- Connect a number from ANY country (country code required, e.g. +254…,
+  +256…, +1…; Tanzanian local 07… also works). Payments are HarakaPay
+  Tanzania only.
+- No disk dependence: sessions, Baileys auth, settings, accounts, payments,
+  referrals and processed-message dedupe all live in Supabase
+  (`xbot_sessions`, `xbot_auth`, `xbot_settings`, `xbot_accounts`,
+  `xbot_payments`, `xbot_referrals`, `xbot_processed` — run
+  `sql/001` + `sql/002` + `sql/003`). Restart/redeploy loses nothing.
+  Only ephemeral temp files (downloads/conversions, yt-dlp binary) touch
+  the OS temp dir and are deleted after use; browser localStorage is a
+  cache only (account/receipt/theme), never the source of truth.
 - Bundles day/week/month (admin editable). 1 number free, extra numbers premium.
 - Referral: invite link, referrer gets free days when invited person pays.
 - Every place its own page: `/` home, `/pair`, `/bots`, `/bundles`, `/referral`,

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { DEFAULT_SETTINGS } from './config.js';
+import { normalizePhone } from './phone.js';
 
 export const id = (p = '') => p + crypto.randomBytes(8).toString('hex');
 export const hash = s => crypto.createHash('sha256').update(String(s)).digest('hex');
@@ -8,13 +9,16 @@ export const recoveryCode = () => crypto.randomBytes(6).toString('hex').toUpperC
 export class Store {
   constructor(db) { this.db = db; this.settings = { ...DEFAULT_SETTINGS }; }
   async loadSettings() {
-    const rows = await this.db.select('xbot_settings', '?select=key,value').catch(() => []);
+    // No disk/memory fallback: if Supabase cannot be read, fail fast.
+    const rows = await this.db.select('xbot_settings', '?select=key,value');
     for (const r of rows || []) this.settings[r.key] = r.value;
     return this.settings;
   }
   async setSetting(key, value) {
-    this.settings[key] = value;
+    // Supabase first; only then update the in-memory copy, so a failed
+    // write never looks saved and nothing lives only in memory/disk.
     await this.db.upsert('xbot_settings', [{ key, value, updated_at: new Date().toISOString() }], 'key');
+    this.settings[key] = value;
   }
   async accountByFingerprint(fp) {
     const rows = await this.db.select('xbot_accounts', `?select=*&fingerprint=eq.${encodeURIComponent(fp)}`);
@@ -46,7 +50,7 @@ export class Store {
   async recover(codeOrNumber) {
     const byCode = await this.db.select('xbot_accounts', `?select=*&recovery_hash=eq.${hash(String(codeOrNumber).trim().toUpperCase())}`);
     if (byCode?.[0]) return byCode[0];
-    const num = String(codeOrNumber).replace(/\D/g, '');
+    const num = normalizePhone(codeOrNumber) || String(codeOrNumber).replace(/\D/g, '');
     const sess = await this.db.select('xbot_sessions', `?select=account_id&number=eq.${num}`);
     if (sess?.[0]) return this.accountById(sess[0].account_id);
     const paid = await this.db.select('xbot_accounts', `?select=*&paid_number=eq.${num}`).catch(() => []);

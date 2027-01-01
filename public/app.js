@@ -75,17 +75,36 @@ async function copyText(text, doneMsg) {
   toast(doneMsg || 'Imenakiliwa.');
 }
 
-/* Namba ya Tanzania: 07XX… / 06XX… / +255…  ->  2557XXXXXXXX */
+/* Kuunganisha: nchi yoyote na country code (+254…, +256…, +1…).
+   Tanzania local 07XX… / 06XX… / 7XX… -> 255… pia inakubalika.
+   Malipo (HarakaPay) ni Tanzania tu — isTzPhone inatumika hapo tu. */
 function normalizePhone(raw) {
-  let p = String(raw || '').replace(/[\s\-()]/g, '');
-  if (p.startsWith('+')) p = p.slice(1);
-  if (p.startsWith('0')) p = '255' + p.slice(1);
-  return p;
+  let d = String(raw || '').replace(/\D/g, '');
+  if (!d) return '';
+  if (d.startsWith('00')) d = d.slice(2);
+  if (/^0[67]\d{8}$/.test(d)) return '255' + d.slice(1);
+  if (/^[67]\d{8}$/.test(d)) return '255' + d;
+  if (d.startsWith('255')) return /^255[67]\d{8}$/.test(d) ? d : '';
+  if (d.startsWith('0')) return '';
+  const trunk = { '254':[9],'256':[9],'250':[9],'234':[10],'233':[9],'27':[9],
+    '44':[10],'91':[10],'92':[10],'880':[10],'63':[10],'62':[9,10,11,12],
+    '61':[9],'49':[10,11],'33':[9] };
+  for (const [cc, lens] of Object.entries(trunk)) {
+    if (d.startsWith(cc + '0') && lens.includes(d.length - cc.length - 1)) {
+      d = cc + d.slice(cc.length + 1); break;
+    }
+  }
+  for (const [cc, lens] of Object.entries(trunk)) {
+    if (d.startsWith(cc)) return lens.includes(d.length - cc.length) ? d : '';
+  }
+  return /^[1-9]\d{6,14}$/.test(d) ? d : '';
 }
-const isTzPhone = (p) => /^255[67]\d{8}$/.test(p);
+const isValidPhone = (p) => Boolean(p);
+const isTzPhone = (p) => /^255[67]\d{8}$/.test(p || '');
 const prettyPhone = (p) => {
   const n = normalizePhone(p);
-  return isTzPhone(n) ? `+255 ${n.slice(3, 6)} ${n.slice(6, 9)} ${n.slice(9)}` : (p || '—');
+  if (!n) return p || '—';
+  return isTzPhone(n) ? `+255 ${n.slice(3, 6)} ${n.slice(6, 9)} ${n.slice(9)}` : `+${n}`;
 };
 const fmtDate = (v) => {
   if (!v) return '—';
@@ -275,7 +294,7 @@ function setMethod(method) {
 async function connectNumber(e) {
   e.preventDefault();
   const phone = normalizePhone($('#connectPhone').value);
-  if (!isTzPhone(phone)) return setMsg('#connectMsg', 'Weka namba sahihi ya Tanzania, mfano 0712 345 678.', false);
+  if (!isValidPhone(phone)) return setMsg('#connectMsg', 'Weka namba sahihi na country code, mfano +254 712 345 678 au Tanzania 0712 345 678.', false);
   if (!state.account?.id) return setMsg('#connectMsg', 'Akaunti bado inaandaliwa — subiri sekunde chache.', false);
 
   const btn = $('#connectBtn');
@@ -550,7 +569,7 @@ async function recover(e) {
     return setMsg('#recoverMsg', 'Weka recovery code au namba uliyounganisha.', false);
   }
   const phone = phoneRaw ? normalizePhone(phoneRaw) : '';
-  if (phoneRaw && !isTzPhone(phone)) {
+  if (phoneRaw && !isValidPhone(phone)) {
     return setMsg('#recoverMsg', 'Namba hiyo haionekani sahihi. Angalia kisha jaribu tena.', false);
   }
   setMsg('#recoverMsg', 'Inatafuta akaunti yako…');
@@ -752,10 +771,11 @@ function applyPage() {
 function rememberPaidNumber() {
   const num = state.account?.paidNumber || state.account?.phone;
   if (!num) return;
-  for (const sel of ['#payPhone', '#connectPhone']) {
-    const el = $(sel);
-    if (el && !el.value) el.value = prettyPhone(num);
-  }
+  // Namba iliyolipa ni ya Tanzania (malipo); ya kuunganisha inaweza kuwa nchi yoyote.
+  const payEl = $('#payPhone');
+  if (payEl && !payEl.value && isTzPhone(normalizePhone(num))) payEl.value = prettyPhone(num);
+  const connectEl = $('#connectPhone');
+  if (connectEl && !connectEl.value) connectEl.value = prettyPhone(num);
 }
 
 /* ---------- Risiti 3D ---------- */

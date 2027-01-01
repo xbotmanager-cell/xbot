@@ -1,7 +1,13 @@
-// Phone normalization for WhatsApp pairing.
+// Phone normalization for WhatsApp pairing — ANY country.
 // WhatsApp needs full international digits: 255712345678 (no +, no leading 0).
-// Tanzanian local forms 0712… / 0612… / 712… become 255…; other countries
-// already in international form (254…, +254…, 00254…) pass through.
+// Tanzanian local forms 0712… / 0612… / 712… become 255…; every other
+// country must include its country code (+254…, 00254…, 254…, +1…, +44…).
+// A trunk 0 written after a known country code (+254 0712…) is dropped.
+const TRUNK_ZERO = { // country code -> subscriber digits (after dropping 0)
+  '254': [9], '256': [9], '250': [9], '255': [9], '234': [10], '233': [9],
+  '27': [9], '44': [10], '91': [10], '92': [10], '880': [10], '63': [10],
+  '62': [9, 10, 11, 12], '61': [9], '49': [10, 11], '33': [9],
+};
 
 export function normalizePhone(raw) {
   if (raw === null || raw === undefined) return null;
@@ -17,6 +23,17 @@ export function normalizePhone(raw) {
   // Any other leading 0 is a local number we cannot place — reject rather
   // than send WhatsApp a number that can never pair.
   if (d.startsWith('0')) return null;
+  for (const [cc, lens] of Object.entries(TRUNK_ZERO)) {
+    if (d.startsWith(cc + '0') && lens.includes(d.length - cc.length - 1)) {
+      d = cc + d.slice(cc.length + 1);
+      break;
+    }
+  }
+  if (d.startsWith('255')) return /^255[67]\d{8}$/.test(d) ? d : null;
+  // Known country codes must have a complete subscriber number.
+  for (const [cc, lens] of Object.entries(TRUNK_ZERO)) {
+    if (d.startsWith(cc)) return lens.includes(d.length - cc.length) ? d : null;
+  }
   // Other countries, international digits only (E.164: 7–15 digits).
   if (/^[1-9]\d{6,14}$/.test(d)) return d;
   return null;
@@ -25,7 +42,7 @@ export function normalizePhone(raw) {
 export const isValidPhone = raw => normalizePhone(raw) !== null;
 
 export const INVALID_PHONE_MSG =
-  'Weka namba sahihi ya WhatsApp, mfano 0712 345 678 au +255 712 345 678.';
+  'Weka namba sahihi ya WhatsApp na country code, mfano +254 712 345 678, +256 712 345 678 au Tanzania 0712 345 678.';
 
 // Turn a Baileys/WhatsApp pairing failure into a clear Swahili message,
 // keeping the raw detail at the end so the real cause is never hidden.

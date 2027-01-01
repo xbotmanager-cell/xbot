@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert';
 import { EventEmitter } from 'node:events';
 import { normalizePhone, pairingErrorMessage } from '../src/phone.js';
+import { loadProcessed, claimMessage, _resetDedupe } from '../src/dedupe.js';
+import { Store } from '../src/store.js';
 import { isTzPhone, normalizeTz } from '../src/payments.js';
 import { SessionManager, waitForSocketReady, requestPairingCodeWithRetry } from '../src/sessions.js';
 import { createServer } from '../src/server.js';
@@ -18,8 +20,17 @@ test('normalizePhone: TZ local/international forms -> 255…', () => {
     ['00255712345678', '255712345678'],
     ['712345678', '255712345678'],
     ['+254712345678', '254712345678'], // Kenya international passes through
+    ['+254 712 345 678', '254712345678'],
+    ['00254712345678', '254712345678'],
+    ['+254 0712 345 678', '254712345678'], // trunk 0 after country code dropped
+    ['+256712345678', '256712345678'], // Uganda
+    ['+250788123456', '250788123456'], // Rwanda
+    ['+2348031234567', '2348031234567'], // Nigeria
+    ['+1 415 555 2671', '14155552671'], // USA
+    ['+44 7123 456789', '447123456789'], // UK
+    ['+91 98765 43210', '919876543210'], // India
   ]) assert.equal(normalizePhone(input), expected, input);
-  for (const bad of ['', null, '0712', '12345', '25571234567', '255512345678', 'abcdefghij', '07123456789']) {
+  for (const bad of ['', null, '0712', '12345', '25571234567', '255512345678', 'abcdefghij', '07123456789', '0712345678'.slice(0,9), '+25471234567'.slice(0,10)]) {
     assert.equal(normalizePhone(bad), null, String(bad));
   }
 });
@@ -216,4 +227,41 @@ test('POST /api/sessions: invalid phone 400 before insert; pairing failure 502 w
     assert.match(poll.pairing_error, /imekataa/);
     assert.match(poll.session.pairing_error, /imekataa/);
   });
+});
+
+test('any-country pairing via API; payments stay Tanzania only', async () => {
+  let seenPhone;
+  const sessions = {
+    info: () => ({ status: 'pairing', pairingCode: 'ABCD1234', pairing_code: 'ABCD1234', pairing_error: null, qr: null, number: seenPhone }),
+    start: async (row, phone) => { seenPhone = phone;
+      return { status: 'pairing', pairingCode: 'ABCD1234', pairing_error: null, qr: null, number: phone }; },
+    stop: async () => {},
+  };
+  await withServer(sessions, async (base, inserted) => {
+    const res = await post(base, { accountId: 'acc_1', phone: '+254 0712 345 678', method: 'pairing' });
+    assert.equal(res.status, 200);
+    assert.equal(seenPhone, '254712345678');
+    assert.equal(inserted[0].number, '254712345678');
+    // HarakaPay: Kenyan number rejected, Tanzanian accepted by validator
+    assert.equal(isTzPhone('+254712345678'), false);
+    assert.equal(isTzPhone('0712345678'), true);
+  });
+});
+
+test('no disk: settings fail fast, setSetting writes Supabase before memory, processed preloads', async () => {
+  const failing = new Store({ select: async () => { throw new Error('supabase down'); } });
+  await assert.rejects(failing.loadSettings(), /supabase down/);
+  let stored = null;
+  const store = new Store({ upsert: async (t, rows) => { stored = [t, rows]; return rows; } });
+  await store.setSetting('prefix', '!');
+  assert.equal(stored[0], 'xbot_settings');
+  assert.equal(store.settings.prefix, '!');
+  const failingWrite = new Store({ upsert: async () => { throw new Error('write failed'); } });
+  await assert.rejects(failingWrite.setSetting('prefix', '?'), /write failed/);
+  assert.notEqual(failingWrite.settings.prefix, '?'); // never memory-only
+  _resetDedupe();
+  const n = await loadProcessed({ select: async () => [{ id: 's1:123@s.whatsapp.net:m1' }] });
+  assert.equal(n, 1);
+  assert.equal(claimMessage('s1', { key: { remoteJid: '123@s.whatsapp.net', id: 'm1' } }), false);
+  _resetDedupe();
 });
