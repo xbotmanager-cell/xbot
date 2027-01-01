@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { id } from './store.js';
 import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
+import { normalizePhone, INVALID_PHONE_MSG } from './phone.js';
 
 const pub = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.webp': 'image/webp', '.png': 'image/png' };
@@ -53,23 +54,50 @@ export function createServer({ cfg, store, sessions }) {
           referral: { code: a.referral_code, invited: (refs || []).length, rewarded: (refs || []).filter(r => r.rewarded).length } });
       }
       if ((p === '/api/connect' || p === '/api/sessions') && req.method === 'POST') {
-        const bb = await body(req); const account_id=bb.account_id||bb.accountId; const phone=bb.phone;
+        const bb = await body(req); const account_id=bb.account_id||bb.accountId;
+        const method = bb.method === 'qr' ? 'qr' : 'pairing';
+        // Normalize BEFORE anything else: 0712… must reach WhatsApp as 255712…
+        const phone = bb.phone ? normalizePhone(bb.phone) : null;
+        if (bb.phone && !phone) return json(res, 400, { error: INVALID_PHONE_MSG, pairing_error: INVALID_PHONE_MSG, status: 'failed' });
+        if (method === 'pairing' && !phone) return json(res, 400, { error: INVALID_PHONE_MSG, pairing_error: INVALID_PHONE_MSG, status: 'failed' });
         const a = await store.accountById(account_id || '');
         if (!a) return json(res, 404, { error: 'Account haikupatikana' });
         if (!store.isActive(a)) return json(res, 402, { error: 'Muda umeisha, lipia kuendelea' });
         const existing = await store.sessionsOf(a.id);
-        if (existing.length >= store.allowedNumbers(a)) {
+        // Failed/logged-out attempts must not eat the free slot and block retry.
+        // Connected rows always count; pairing rows only while actually live
+        // (a stale pairing row from before a restart must not block retry).
+        const active = existing.filter(x => x.status === 'connected'
+          || (['pairing', 'connecting'].includes(x.status)
+            && ['pairing', 'connecting', 'connected'].includes(sessions.info(x.id).status)));
+        if (active.length >= store.allowedNumbers(a)) {
           return json(res, 402, { error: 'Namba ya ziada ni premium, lipia bundle kuongeza', premium: true });
         }
-        const row = { id: id('ses_'), account_id: a.id, number: phone ? normalizeTz(phone) : null, status: 'pairing' };
+        for (const stale of existing.filter(x => !active.includes(x))) {
+          await sessions.stop(stale.id).catch(() => {});
+          await store.db.remove('xbot_sessions', `?id=eq.${stale.id}`).catch(() => {});
+        }
+        const row = { id: id('ses_'), account_id: a.id, number: phone, status: 'pairing' };
         await store.db.insert('xbot_sessions', row);
-        const entry = await sessions.start(row, phone);
-        return json(res, 200, { session: row, pairing_code: entry.pairingCode, qr: entry.qr ? await QRCode.toDataURL(entry.qr) : null });
+        const entry = await sessions.start(row, phone, { method });
+        const qr = entry.qr ? await QRCode.toDataURL(entry.qr) : null;
+        // Code/QR/error live INSIDE session too — that is where the site reads them.
+        const session = { ...row, status: entry.status, number: entry.number || phone,
+          pairing_code: entry.pairingCode, pairingCode: entry.pairingCode,
+          pairing_error: entry.pairing_error || null, error: entry.pairing_error || null, qr };
+        if (entry.pairing_error && !entry.pairingCode && !qr) {
+          return json(res, 502, { error: entry.pairing_error, pairing_error: entry.pairing_error,
+            status: entry.status, session, pairing_code: null, qr: null });
+        }
+        return json(res, 200, { session, status: entry.status,
+          pairing_code: entry.pairingCode, pairingCode: entry.pairingCode,
+          pairing_error: entry.pairing_error || null, qr });
       }
       if (p.startsWith('/api/session/')) {
         const sid = p.split('/')[3];
         const info = sessions.info(sid);
-        return json(res, 200, { ...info, qr: info.qr ? await QRCode.toDataURL(info.qr) : null });
+        const qr = info.qr ? await QRCode.toDataURL(info.qr) : null;
+        return json(res, 200, { ...info, qr, session: { id: sid, ...info, qr } });
       }
       if (p === '/api/pay' && req.method === 'POST') {
         const bp = await body(req); const account_id=bp.account_id||bp.accountId; const bundle_id=bp.bundle_id||bp.bundleId; const phone=bp.phone;
@@ -175,7 +203,9 @@ export function createServer({ cfg, store, sessions }) {
         const sid = p.split('/')[3];
         if (req.method === 'DELETE') { await sessions.stop(sid); await store.db.remove('xbot_sessions', `?id=eq.${sid}`); return json(res, 200, { ok: true }); }
         const info = sessions.info(sid);
-        return json(res, 200, { session: { id: sid, ...info }, ...info, qr: info.qr ? await QRCode.toDataURL(info.qr) : null, pairing_code: info.pairingCode });
+        const qr = info.qr ? await QRCode.toDataURL(info.qr) : null;
+        return json(res, 200, { session: { id: sid, ...info, qr }, ...info, qr,
+          pairing_code: info.pairingCode, pairing_error: info.pairing_error });
       }
       if (p === '/api/referral') {
         const a = await store.accountById(url.searchParams.get('account_id') || url.searchParams.get('accountId') || '');
@@ -187,10 +217,14 @@ export function createServer({ cfg, store, sessions }) {
       }
       // Static website — every place its own page/route
       if (p === '/xbot.webp') { const b64 = path.join(pub, '..', 'assets', 'xbot.webp.b64'); if (fs.existsSync(b64)) { res.writeHead(200, { 'Content-Type': 'image/webp' }); return res.end(Buffer.from(fs.readFileSync(b64, 'utf8'), 'base64')); } }
-      const PAGES = ['/', '/pair', '/bots', '/bundles', '/referral', '/admin', '/receipt', '/account'];
+      // Kila mahali ukurasa wake — separate page file per route (xmonitor style)
+      const PAGES = { '/': 'index.html', '/pair': 'pair.html', '/bots': 'bots.html',
+        '/bundles': 'bundles.html', '/referral': 'referral.html', '/admin': 'admin.html',
+        '/receipt': 'receipt.html', '/account': 'account.html' };
       // Live games: hub + one page per game, assets under /games/
       const isGamePage = p === '/games' || /^\/games\/(ttt|chess|connect4|2048|snake|memory|mines|slots|roulette|blackjack)$/.test(p);
-      const file = isGamePage ? 'games/index.html' : PAGES.includes(p) ? 'index.html' : p.slice(1);
+      const file = isGamePage ? 'games/index.html'
+        : PAGES[p] || PAGES[p.replace(/\/+$/, '')] || p.slice(1);
       const full = path.join(pub, file);
       if (full.startsWith(pub) && fs.existsSync(full) && fs.statSync(full).isFile()) {
         res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' });

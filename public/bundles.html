@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="sw">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="description" content="XBOT — unganisha namba yako, endesha bot yako na lipa kifurushi kwa urahisi.">
+  <title>XBOT — Vifurushi</title>
+  <link rel="icon" href="/xbot.webp" type="image/webp">
+  <script>try{var t=localStorage.getItem('xbot_theme');document.documentElement.dataset.theme=t||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')}catch(e){document.documentElement.dataset.theme='light'}</script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=JetBrains+Mono:wght@400;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="XBOT mwanzo">
+      <img src="/xbot.webp" alt="XBOT" width="36" height="36">
+      <span>XBOT</span>
+    </a>
+    <nav class="nav" aria-label="Kurasa za XBOT">
+      <a href="/" data-nav="home">Mwanzo</a>
+      <a href="/pair" data-nav="pair">Unganisha</a>
+      <a href="/bots" data-nav="bots">Bot Zangu</a>
+      <a href="/bundles" data-nav="bundles" class="is-active">Vifurushi</a>
+      <a href="/referral" data-nav="referral">Alika Rafiki</a>
+      <a href="/account" data-nav="account">Akaunti</a>
+    </nav>
+    <div class="top-actions">
+      <span id="accountPill" class="pill pill-muted">Inaandaa akaunti…</span>
+      <button id="themeToggle" class="btn btn-ghost btn-small" type="button" aria-label="Badilisha mwonekano mweusi/mweupe">◐</button>
+      <a href="/admin" data-nav="admin" class="btn btn-ghost btn-small">Admin</a>
+    </div>
+  </header>
+  <nav class="nav nav-mobile" aria-label="Kurasa za XBOT">
+      <a href="/" data-nav="home">Mwanzo</a>
+      <a href="/pair" data-nav="pair">Unganisha</a>
+      <a href="/bots" data-nav="bots">Bot Zangu</a>
+      <a href="/bundles" data-nav="bundles" class="is-active">Vifurushi</a>
+      <a href="/referral" data-nav="referral">Alika Rafiki</a>
+      <a href="/account" data-nav="account">Akaunti</a>
+  </nav>
+
+  <main class="wrap">
+    <div id="globalAlert" class="alert" role="alert" hidden></div>
+    <section id="vifurushi" class="section" aria-labelledby="bundlesTitle">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow dark">Malipo</p>
+          <h2 id="bundlesTitle">Vifurushi</h2>
+          <p class="muted">Chagua kifurushi cha siku, wiki au mwezi. Bei zinatoka moja kwa moja kwenye mfumo.</p>
+        </div>
+        <button id="refreshBundles" class="btn btn-ghost" type="button">Onyesha upya</button>
+      </div>
+      <div id="bundlesList" class="grid grid-3">
+        <article class="card empty"><p class="muted">Inapakia vifurushi…</p></article>
+      </div>
+
+      <article class="card pay-card" aria-labelledby="payTitle">
+        <div class="grid grid-2">
+          <div>
+            <p class="eyebrow dark">Lipa kwa HarakaPay</p>
+            <h3 id="payTitle">Malipo ya simu — Tanzania</h3>
+            <p class="muted">Weka namba yako ya malipo. Utapokea ujumbe wa kuthibitisha malipo kwenye simu yako — thibitisha kwa PIN yako. Usifunge ukurasa huu mpaka upate ujumbe wa kukamilika.</p>
+            <div class="selected-bundle" id="selectedBundle">Hujachagua kifurushi bado — chagua hapo juu.</div>
+          </div>
+          <form id="payForm" class="form" novalidate>
+            <label>
+              <span>Kifurushi</span>
+              <select id="payBundle" required>
+                <option value="">Chagua kifurushi…</option>
+              </select>
+            </label>
+            <label>
+              <span>Namba ya malipo (Tanzania)</span>
+              <input id="payPhone" type="tel" inputmode="tel" autocomplete="tel" placeholder="07XX XXX XXX" required>
+              <small>M-Pesa, Tigo Pesa, Airtel Money na nyingine zinazokubaliwa na HarakaPay.</small>
+            </label>
+            <button id="payBtn" class="btn btn-dark btn-block" type="submit">Lipa sasa</button>
+            <p id="payMsg" class="form-msg" role="status"></p>
+          </form>
+        </div>
+      </article>
+    </section>
+    <footer class="footer">
+      <img src="/xbot.webp" alt="" width="30" height="30">
+      <p><strong>XBOT</strong> · xbot.lupinverse.site<br><span class="muted">Unganisha namba yako, endesha bot yako, lipa kwa urahisi.</span></p>
+    </footer>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

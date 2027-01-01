@@ -1,39 +1,179 @@
 import { useSupabaseAuthState } from './authState.js';
 import { followChannels, reactToChannelPost, withForwardedFromChannel } from './channels.js';
 import { cacheForAntidelete, handleAntidelete } from './antidelete.js';
+import { normalizePhone, pairingErrorMessage, isRetryablePairingError, INVALID_PHONE_MSG } from './phone.js';
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// A Baileys socket is only ready for requestPairingCode once WhatsApp has
+// finished the noise handshake + registration and sent pair-device (the QR
+// event), or the connection is open. Calling it after a fixed delay races
+// the handshake: the query goes out on a socket that is not open yet and
+// fails with "Connection Closed". Wait for the real event instead.
+export function waitForSocketReady(sock, { timeoutMs = 25000, isReady = () => false } = {}) {
+  if (isReady()) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { sock.ev.off?.('connection.update', onUpdate); } catch {}
+      if (err) reject(err); else resolve();
+    };
+    const onUpdate = u => {
+      if (u.qr || u.connection === 'open') finish();
+      else if (u.connection === 'close') {
+        const err = u.lastDisconnect?.error || new Error('Connection Closed');
+        if (!err.code) err.code = 'SOCKET_CLOSED';
+        finish(err);
+      }
+    };
+    const timer = setTimeout(() => {
+      const err = new Error('WhatsApp socket ready timeout');
+      err.code = 'READY_TIMEOUT';
+      finish(err);
+    }, timeoutMs);
+    timer.unref?.();
+    sock.ev.on('connection.update', onUpdate);
+    if (isReady()) finish(); // QR may have landed between check and listen
+  });
+}
+
+// Request a pairing code: normalized international digits only, wait for the
+// socket, retry transient failures within one overall time budget, and let
+// real WhatsApp rejections (bad-request, rate-overlimit) fail fast.
+export async function requestPairingCodeWithRetry(sock, rawPhone, {
+  timeoutMs = 30000, attempts = 3, retryDelayMs = 1000, isReady, logger = console, sleepFn = sleep,
+} = {}) {
+  const phone = normalizePhone(rawPhone);
+  if (!phone) {
+    const err = new Error(INVALID_PHONE_MSG);
+    err.code = 'INVALID_PHONE';
+    throw err;
+  }
+  const deadline = Date.now() + timeoutMs;
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const err = new Error('WhatsApp socket ready timeout');
+        err.code = 'READY_TIMEOUT';
+        throw err;
+      }
+      await waitForSocketReady(sock, { timeoutMs: remaining, isReady });
+      return await sock.requestPairingCode(phone);
+    } catch (e) {
+      lastErr = e;
+      logger.error?.(`pairing attempt ${attempt}/${attempts} for ${phone} failed: ${e.message}`);
+      if (attempt >= attempts || !isRetryablePairingError(e)) throw e;
+      await sleepFn(retryDelayMs * attempt);
+    }
+  }
+  throw lastErr;
+}
 
 // Multi-session manager: one Baileys socket per connected number.
 export class SessionManager {
-  constructor({ db, store, settings, onMessage, logger = console }) {
-    Object.assign(this, { db, store, settings, onMessage, logger });
-    this.live = new Map(); // sessionId -> { sock, qr, pairingCode, status, number }
+  constructor({ db, store, settings, onMessage, logger = console,
+    loadBaileys = () => import('@whiskeysockets/baileys'),
+    pairingTimeoutMs = 30000, pairingAttempts = 3, pairingRetryDelayMs = 1000,
+    reconnectDelayMs = 3000, maxPairingReconnects = 3 }) {
+    Object.assign(this, { db, store, settings, onMessage, logger, loadBaileys,
+      pairingTimeoutMs, pairingAttempts, pairingRetryDelayMs, reconnectDelayMs, maxPairingReconnects });
+    this.live = new Map(); // sessionId -> { sock, qr, pairingCode, pairing_error, status, number }
+    this.reconnects = new Map(); // sessionId -> unpaired reconnect count
   }
-  async start(sessionRow, phone) {
-    if (this.live.has(sessionRow.id)) return this.live.get(sessionRow.id);
-    const baileys = await import('@whiskeysockets/baileys');
+
+  async start(sessionRow, phone, { method } = {}) {
+    const existing = this.live.get(sessionRow.id);
+    if (existing && existing.status !== 'failed' && existing.status !== 'closed') {
+      if (existing._startPromise) await existing._startPromise.catch(() => {});
+      return existing;
+    }
+    if (existing) this.live.delete(sessionRow.id); // failed/closed: fresh attempt
+
+    const rawPhone = phone ?? sessionRow.number ?? null;
+    const number = rawPhone ? normalizePhone(rawPhone) : null;
+    if (rawPhone && !number) {
+      const err = new Error(INVALID_PHONE_MSG);
+      err.code = 'INVALID_PHONE';
+      throw err;
+    }
+    const wantPairing = method !== 'qr' && !!number;
+
+    const baileys = await this.loadBaileys();
     const { state, saveCreds } = await useSupabaseAuthState(this.db, sessionRow.id, baileys);
-    const sock = baileys.default({ auth: state, printQRInTerminal: false });
-    const entry = { sock, qr: null, pairingCode: null, status: 'pairing', number: sessionRow.number || phone || null, antideleteCache: new Map() };
+    // Browser must be a known web client: WhatsApp answers companion_hello
+    // with bad-request for custom app names (Baileys 7.3 maps those back to
+    // Chrome/Mac OS). Ubuntu+Chrome is accepted as-is.
+    const browser = baileys.Browsers?.ubuntu ? baileys.Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '22.04.4'];
+    const sock = baileys.default({
+      auth: state,
+      browser,
+      connectTimeoutMs: 20000,
+      defaultQueryTimeoutMs: 20000,
+    });
+    const alreadyPaired = !!(state.creds.registered || state.creds.me);
+    const entry = {
+      sock, qr: null,
+      pairingCode: alreadyPaired ? (state.creds.pairingCode || null) : null,
+      pairing_error: null,
+      status: alreadyPaired ? 'connecting' : 'pairing',
+      number: number || sessionRow.number || null,
+      antideleteCache: new Map(),
+      _ready: false, _terminal: false, _startPromise: null,
+    };
     this.live.set(sessionRow.id, entry);
-    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('creds.update', update => {
+      Promise.resolve(saveCreds(update)).catch(e => this.logger.error('saveCreds', e.message));
+    });
     sock.ev.on('connection.update', async u => {
-      if (u.qr) entry.qr = u.qr;
+      if (u.qr) { entry.qr = u.qr; entry._ready = true; }
       if (u.connection === 'open') {
+        entry._ready = true;
         entry.status = 'connected';
-        entry.number = (sock.user?.id || '').split(':')[0].split('@')[0];
+        entry.pairing_error = null;
+        this.reconnects.delete(sessionRow.id);
+        entry.number = (sock.user?.id || '').split(':')[0].split('@')[0] || entry.number;
         await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
           { status: 'connected', number: entry.number, updated_at: new Date().toISOString() }).catch(() => {});
         // Every deployed bot automatically follows main + admin channels.
         this.followChannelsFor(entry).catch(e => this.logger.error(e));
       }
       if (u.connection === 'close') {
-        entry.status = 'closed';
-        this.live.delete(sessionRow.id);
         const code = u.lastDisconnect?.error?.output?.statusCode;
-        if (code !== baileys.DisconnectReason.loggedOut) {
-          setTimeout(() => this.start(sessionRow, phone).catch(e => this.logger.error(e)), 3000);
+        if (entry._terminal || entry.status === 'failed' || entry._pairingPending) return; // pairing promise owns this failure
+        const paired = !!(state.creds.registered || state.creds.me || entry.status === 'connected');
+        if (code === baileys.DisconnectReason?.loggedOut) {
+          entry.status = 'failed';
+          entry._terminal = true;
+          entry.pairing_error = pairingErrorMessage(u.lastDisconnect?.error || new Error('logged out'));
+          await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
+            { status: 'logged_out', updated_at: new Date().toISOString() }).catch(() => {});
+          return;
+        }
+        this.live.delete(sessionRow.id);
+        if (paired) {
+          // Includes restart-required (515) right after a successful pair.
+          setTimeout(() => this.start(sessionRow, number, { method }).catch(e => this.logger.error(e)), this.reconnectDelayMs);
         } else {
-          await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`, { status: 'logged_out' }).catch(() => {});
+          // Unpaired socket died (QR refs ended, network): retry a few times
+          // with a fresh code, then surface a real failure instead of looping.
+          const n = (this.reconnects.get(sessionRow.id) || 0) + 1;
+          this.reconnects.set(sessionRow.id, n);
+          if (n <= this.maxPairingReconnects) {
+            setTimeout(() => this.start(sessionRow, number, { method }).catch(e => this.logger.error(e)), this.reconnectDelayMs);
+          } else {
+            entry.status = 'failed';
+            entry._terminal = true;
+            entry.pairing_error = pairingErrorMessage(u.lastDisconnect?.error || new Error('Connection Closed'));
+            this.live.set(sessionRow.id, entry);
+            await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
+              { status: 'failed', updated_at: new Date().toISOString() }).catch(() => {});
+          }
         }
       }
     });
@@ -65,9 +205,40 @@ export class SessionManager {
         await this.onMessage({ sock, msg, session: sessionRow, account }).catch(e => this.logger.error(e));
       }
     });
-    if (phone && !state.creds.registered) {
-      await new Promise(r => setTimeout(r, 1500));
-      entry.pairingCode = await sock.requestPairingCode(phone.replace(/\D/g, '')).catch(() => null);
+
+    if (!alreadyPaired && (wantPairing || method === 'qr')) {
+      entry._pairingPending = true;
+      entry._startPromise = (async () => {
+        try {
+          if (wantPairing) {
+            entry.pairingCode = await requestPairingCodeWithRetry(sock, number, {
+              timeoutMs: this.pairingTimeoutMs,
+              attempts: this.pairingAttempts,
+              retryDelayMs: this.pairingRetryDelayMs,
+              isReady: () => entry._ready,
+              logger: this.logger,
+            });
+            entry.pairing_error = null;
+            this.logger.log?.(`pairing code ready for ${number}`);
+          } else {
+            // QR method: wait until the QR actually exists before answering,
+            // and do NOT request a pairing code (that sets creds.me and
+            // pollutes the QR flow).
+            await waitForSocketReady(sock, { timeoutMs: this.pairingTimeoutMs, isReady: () => entry._ready });
+          }
+        } catch (e) {
+          entry.status = 'failed';
+          entry._terminal = true;
+          entry.pairingCode = null;
+          entry.pairing_error = pairingErrorMessage(e);
+          this.logger.error(`pairing failed for ${number || sessionRow.id}: ${e.message}`);
+          await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
+            { status: 'failed', updated_at: new Date().toISOString() }).catch(() => {});
+          try { sock.end?.(); } catch {}
+        }
+      })();
+      await entry._startPromise;
+      entry._pairingPending = false;
     }
     return entry;
   }
@@ -111,11 +282,17 @@ export class SessionManager {
   }
   info(sessionId) {
     const e = this.live.get(sessionId);
-    return e ? { status: e.status, number: e.number, qr: e.qr, pairingCode: e.pairingCode } : { status: 'offline' };
+    if (!e) return { status: 'offline', number: null, qr: null, pairingCode: null, pairing_code: null, pairing_error: null, error: null };
+    return {
+      status: e.status, number: e.number, qr: e.qr,
+      pairingCode: e.pairingCode, pairing_code: e.pairingCode,
+      pairing_error: e.pairing_error || null, error: e.pairing_error || null,
+    };
   }
   async stop(sessionId) {
     const e = this.live.get(sessionId);
-    if (e) { try { e.sock.end(); } catch {} this.live.delete(sessionId); }
+    if (e) { e._terminal = true; try { e.sock?.end(); } catch {} this.live.delete(sessionId); }
+    this.reconnects.delete(sessionId);
     await this.db.update('xbot_sessions', `?id=eq.${sessionId}`, { status: 'stopped' }).catch(() => {});
   }
 }

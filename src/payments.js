@@ -1,3 +1,4 @@
+import { normalizePhone } from './phone.js';
 // HarakaPay Tanzania only. USSD push collect + status check.
 export class HarakaPay {
   constructor(apiKey, fetchFn = fetch) { this.key = apiKey; this.fetch = fetchFn; }
@@ -22,5 +23,8 @@ export class HarakaPay {
     return { paid: ['paid', 'success', 'successful', 'completed'].includes(s), raw: data };
   }
 }
-export const isTzPhone = p => /^255[67]\d{8}$/.test(String(p).replace(/\D/g, '').replace(/^0/, '255'));
-export const normalizeTz = p => String(p).replace(/\D/g, '').replace(/^0/, '255');
+export const normalizeTz = p => {
+  const n = normalizePhone(p);
+  return n && /^255[67]\d{8}$/.test(n) ? n : String(p ?? '').replace(/\D/g, '');
+};
+export const isTzPhone = p => /^255[67]\d{8}$/.test(normalizePhone(p) || '');

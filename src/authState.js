@@ -43,5 +43,16 @@ export async function useSupabaseAuthState(db, sessionId, baileysLib) {
       },
     },
   };
-  return { state, saveCreds: () => write('creds', creds) };
+  let credsQueue = Promise.resolve();
+  const saveCreds = update => {
+    if (update && typeof update === 'object') Object.assign(creds, update);
+    const snapshot = JSON.parse(JSON.stringify(creds, BufferJSON.replacer));
+    credsQueue = credsQueue.catch(() => {}).then(() =>
+      db.upsert('xbot_auth', [{
+        session_id: sessionId, key: 'creds', value: snapshot,
+        updated_at: new Date().toISOString(),
+      }], 'session_id,key'));
+    return credsQueue;
+  };
+  return { state, saveCreds };
 }

@@ -1,5 +1,5 @@
 'use strict';
-/* XBOT — xbot.lupinverse.site
+/* XBOT — xbot.lupinverse.site · kila ukurasa faili lake (index/pair/bots/bundles/referral/account/admin/receipt.html), app.js hii ni shared
    Hakuna login: akaunti inatengenezwa kiotomatiki kwa device fingerprint.
    API (JSON):
      POST /api/account/auto      { fingerprint, accountId?, referralCode? }
@@ -45,6 +45,7 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) =>
 
 function toast(msg) {
   const el = $('#toast');
+  if (!el) return;
   el.textContent = msg;
   el.hidden = false;
   clearTimeout(toast._t);
@@ -58,6 +59,7 @@ function setMsg(sel, msg, ok = true) {
 }
 function showAlert(msg) {
   const el = $('#globalAlert');
+  if (!el) return;
   el.textContent = msg || '';
   el.hidden = !msg;
 }
@@ -194,15 +196,22 @@ async function loadAccount() {
   return data;
 }
 
+const setText = (sel, txt) => { const el = $(sel); if (el) el.textContent = txt; };
 function renderAccount() {
   const a = state.account || {};
-  $('#accountId').textContent = a.id || '—';
-  $('#recoveryCode').textContent = a.recoveryCode || 'Haionekani — rudisha akaunti au wasiliana na msaada';
-  $('#accountPhone').textContent = a.phone ? prettyPhone(a.phone) : 'Bado haijaunganishwa';
-  $('#accountPill').textContent = a.id ? 'Akaunti iko tayari' : 'Inaandaa akaunti…';
-  $('#accountPill').classList.toggle('pill-muted', !a.id);
-  $('#accountState').textContent = a.phone ? 'Imeunganishwa' : 'Haijaunganishwa bado';
-  $('#accountState').className = 'pill' + (a.phone ? '' : ' pill-off');
+  setText('#accountId', a.id || '—');
+  setText('#recoveryCode', a.recoveryCode || 'Haionekani — rudisha akaunti au wasiliana na msaada');
+  setText('#accountPhone', a.phone ? prettyPhone(a.phone) : 'Bado haijaunganishwa');
+  const pill = $('#accountPill');
+  if (pill) {
+    pill.textContent = a.id ? 'Akaunti iko tayari' : 'Inaandaa akaunti…';
+    pill.classList.toggle('pill-muted', !a.id);
+  }
+  const st = $('#accountState');
+  if (st) {
+    st.textContent = a.phone ? 'Imeunganishwa' : 'Haijaunganishwa bado';
+    st.className = 'pill' + (a.phone ? '' : ' pill-off');
+  }
   renderTrial();
   renderReferral();
 }
@@ -215,6 +224,7 @@ function trialEnd() {
   return Number.isNaN(t) ? null : { end: t, paid: Boolean(a.expiresAt) };
 }
 function renderTrial() {
+  if (!$('#trialStatus')) return; // trial box iko home (index.html) tu
   clearInterval(state.countdownTimer);
   const tick = () => {
     const info = trialEnd();
@@ -254,8 +264,10 @@ function setMethod(method) {
     b.classList.toggle('is-active', active);
     b.setAttribute('aria-pressed', String(active));
   });
-  $('#connectBtn').textContent = method === 'qr' ? 'Tengeneza QR code' : 'Tengeneza code ya kuunganisha';
-  $('#stepThree').innerHTML = method === 'qr'
+  const cBtn = $('#connectBtn');
+  if (cBtn) cBtn.textContent = method === 'qr' ? 'Tengeneza QR code' : 'Tengeneza code ya kuunganisha';
+  const step3 = $('#stepThree');
+  if (step3) step3.innerHTML = method === 'qr'
     ? 'Elekeza kamera ya WhatsApp kwenye <strong>QR code</strong> hapo juu.'
     : 'Chagua <strong>Unganisha kwa namba ya simu</strong>, kisha weka pairing code hapo juu.';
 }
@@ -359,7 +371,7 @@ const statusLabel = (raw) => {
 
 async function loadBots() {
   const box = $('#botsList');
-  if (!state.account?.id) return;
+  if (!box || !state.account?.id) return; // bots.html tu
   try {
     const data = await api(`/api/sessions?${accountQuery()}`);
     const bots = asArray(data, ['sessions', 'bots']);
@@ -421,6 +433,7 @@ const periodLabel = (b) => {
 
 async function loadBundles() {
   const box = $('#bundlesList');
+  if (!box) return; // bundles.html tu
   try {
     const data = await api('/api/bundles');
     state.bundles = asArray(data, ['bundles', 'packages'])
@@ -440,7 +453,7 @@ async function loadBundles() {
         <span class="meta"><b>Chagua kifurushi hiki →</b></span>
       </button>`;
     }).join('');
-    $('#payBundle').innerHTML = '<option value="">Chagua kifurushi…</option>' + state.bundles.map((b) =>
+    if ($('#payBundle')) $('#payBundle').innerHTML = '<option value="">Chagua kifurushi…</option>' + state.bundles.map((b) =>
       `<option value="${esc(pick(b, ['id', 'bundleId', '_id', 'slug']))}">` +
       `${esc(pick(b, ['name', 'title'], 'Kifurushi'))} — ${esc(fmtMoney(pick(b, ['price', 'amount'], 0)))}</option>`).join('');
     $$('[data-bundle]', box).forEach((card) =>
@@ -461,12 +474,13 @@ function selectBundle(id, scroll) {
     card.classList.toggle('is-selected', active);
     card.setAttribute('aria-pressed', String(active));
   });
-  $('#payBundle').value = id;
+  if ($('#payBundle')) $('#payBundle').value = id;
   const b = state.bundles.find((x) => String(pick(x, ['id', 'bundleId', '_id', 'slug'])) === String(id));
-  $('#selectedBundle').textContent = b
+  const selBox = $('#selectedBundle');
+  if (selBox) selBox.textContent = b
     ? `Umechagua: ${pick(b, ['name', 'title'], 'Kifurushi')} (${periodLabel(b)}) — ${fmtMoney(pick(b, ['price', 'amount'], 0))}`
     : 'Hujachagua kifurushi bado — chagua hapo juu.';
-  if (scroll && b) $('#payForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (scroll && b) $('#payForm')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
 /* ---------- Malipo (HarakaPay) ---------- */
@@ -505,18 +519,19 @@ function referralLink() {
   return code ? `${location.origin}/?ref=${encodeURIComponent(code)}` : '';
 }
 function renderReferral(stats) {
+  if (!$('#referralLink')) return; // referral.html tu
   const link = referralLink();
   $('#referralLink').value = link || 'Link itaonekana akaunti ikiwa tayari…';
   const text = encodeURIComponent(`Jiunge na XBOT — unganisha namba yako na uendeshe bot yako: ${link}`);
-  $('#whatsappShare').href = `https://wa.me/?text=${text}`;
+  if ($('#whatsappShare')) $('#whatsappShare').href = `https://wa.me/?text=${text}`;
   const s = stats || state.account?.referralStats || state.account?.referral || {};
-  $('#statInvited').textContent = pick(s, ['invited', 'joined', 'total', 'referrals', 'count'], '—');
-  $('#statPaid').textContent = pick(s, ['paid', 'converted', 'paying'], '—');
+  setText('#statInvited', pick(s, ['invited', 'joined', 'total', 'referrals', 'count'], '—'));
+  setText('#statPaid', pick(s, ['paid', 'converted', 'paying'], '—'));
   const earned = pick(s, ['earned', 'earnings', 'freeDays', 'free_days', 'bonusDays', 'reward'], '');
-  $('#statEarned').textContent = earned === '' ? '—' : earned;
+  setText('#statEarned', earned === '' ? '—' : earned);
 }
 async function loadReferral() {
-  if (!state.account?.id) return;
+  if (!$('#referralLink') || !state.account?.id) return;
   try {
     const data = await api(`/api/referral?${accountQuery()}`);
     const r = data?.referral || data || {};
@@ -575,7 +590,8 @@ async function loadAdmin(tab = state.adminTab) {
     t.setAttribute('aria-selected', String(active));
   });
   const box = $('#adminTable');
-  $('#channelsPanel').hidden = tab !== 'channels';
+  if (!box) return; // admin.html tu
+  if ($('#channelsPanel')) $('#channelsPanel').hidden = tab !== 'channels';
   if (tab === 'channels') { box.innerHTML = ''; loadChannels(); return; }
   box.innerHTML = `<p class="muted">Inapakia ${esc(ADMIN_TITLES[tab].toLowerCase())}…</p>`;
   try {
@@ -593,13 +609,14 @@ async function loadAdmin(tab = state.adminTab) {
   } catch (err) {
     box.innerHTML = `<p class="muted">${esc(err.message)}</p>`;
     setMsg('#adminMsg', err.message, false);
-    if (/ruhusa|401|403|key/i.test(err.message)) $('#adminBody').hidden = false;
+    if (/ruhusa|401|403|key/i.test(err.message) && $('#adminBody')) $('#adminBody').hidden = false;
   }
 }
 
 function renderAdminTable() {
   const box = $('#adminTable');
-  const q = $('#adminSearch').value.trim().toLowerCase();
+  if (!box) return;
+  const q = ($('#adminSearch')?.value || '').trim().toLowerCase();
   const rows = state.adminRows.filter((r) =>
     !q || JSON.stringify(r).toLowerCase().includes(q));
   if (!rows.length) {
@@ -622,12 +639,13 @@ function renderAdminTable() {
   $$('[data-edit-bundle]', box).forEach((btn) => btn.addEventListener('click', () => {
     const visible = rows[Number(btn.dataset.editBundle)];
     fillBundleForm(visible);
-    $('#bundleForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    $('#bundleForm')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }));
 }
 
 function fillBundleEditorHint() { /* jedwali lenyewe lina kitufe cha Hariri */ }
 function fillBundleForm(b) {
+  if (!$('#bfId')) return;
   $('#bfId').value = pick(b, ['id', 'bundleId', '_id']);
   $('#bfName').value = pick(b, ['name', 'title']);
   $('#bfPeriod').value = ['day', 'week', 'month'].includes(String(b.period).toLowerCase())
@@ -675,6 +693,7 @@ async function saveBundle(e) {
 
 function renderSettings() {
   const box = $('#settingsFields');
+  if (!box) return;
   const entries = Object.entries(state.settings || {})
     .filter(([, v]) => v === null || typeof v !== 'object');
   if (!entries.length) {
@@ -716,19 +735,18 @@ async function saveSettings(e) {
 }
 
 
-/* ---------- Kila mahali ukurasa wake ---------- */
-const PAGES = { '/': 'home', '/pair': 'pair', '/bots': 'bots', '/bundles': 'bundles',
-  '/referral': 'referral', '/admin': 'admin', '/receipt': 'receipt', '/account': 'account' };
-function currentPage() { return PAGES[location.pathname] || 'home'; }
+/* ---------- Kila mahali ukurasa wake — faili tofauti, page inatambulika kwa pathname ---------- */
+const PAGES = { '/': 'home', '/index.html': 'home', '/pair': 'pair', '/pair.html': 'pair',
+  '/bots': 'bots', '/bots.html': 'bots', '/bundles': 'bundles', '/bundles.html': 'bundles',
+  '/referral': 'referral', '/referral.html': 'referral', '/admin': 'admin', '/admin.html': 'admin',
+  '/receipt': 'receipt', '/receipt.html': 'receipt', '/account': 'account', '/account.html': 'account' };
+function currentPage() { return PAGES[location.pathname.replace(/\/+$/, '') || '/'] || 'home'; }
 function applyPage() {
   const page = currentPage();
-  $$('[data-page]').forEach((el) => { el.hidden = el.dataset.page !== page; });
   $$('[data-nav]').forEach((a) => a.classList.toggle('is-active', a.dataset.nav === page));
-  if (page === 'admin' && adminKey()) { $('#adminBody').hidden = false; loadAdmin(); }
+  if (page === 'admin' && adminKey() && $('#adminBody')) { $('#adminBody').hidden = false; loadAdmin(); }
   if (page === 'receipt') renderReceipt();
-  window.scrollTo({ top: 0 });
 }
-function goTo(path) { history.pushState({}, '', path); applyPage(); }
 
 /* ---------- Namba ya malipo inakumbukwa ---------- */
 function rememberPaidNumber() {
@@ -745,12 +763,12 @@ function renderReceipt() {
   let r = null;
   try { r = JSON.parse(localStorage.getItem('xbot_receipt') || 'null'); } catch { r = null; }
   if (r) {
-    $('#receiptAmount').textContent = fmtMoney(r.amount_tzs || r.amount);
-    $('#receiptBundle').textContent = r.bundle || '—';
-    $('#receiptPhone').textContent = prettyPhone(r.paid_number || r.phone);
-    $('#receiptUntil').textContent = fmtDate(r.paid_until);
-    $('#receiptId').textContent = r.id || '—';
-    $('#receiptDate').textContent = fmtDate(r.date);
+    setText('#receiptAmount', fmtMoney(r.amount_tzs || r.amount));
+    setText('#receiptBundle', r.bundle || '—');
+    setText('#receiptPhone', prettyPhone(r.paid_number || r.phone));
+    setText('#receiptUntil', fmtDate(r.paid_until));
+    setText('#receiptId', r.id || '—');
+    setText('#receiptDate', fmtDate(r.date));
   }
   const card = $('#receiptCard');
   if (!card || card.dataset.tilt) return;
@@ -779,8 +797,7 @@ async function pollPayment(paymentId) {
         if (state.account) { state.account.paidNumber = data.receipt.paid_number; state.account.phone = data.receipt.paid_number; saveAccount(); }
         rememberPaidNumber();
         toast('Malipo yamekamilika — risiti yako iko hapa.');
-        goTo('/receipt');
-        loadAccount().catch(() => {});
+        location.href = '/receipt';
         return;
       }
     } catch { /* endelea kusubiri */ }
@@ -791,6 +808,7 @@ async function pollPayment(paymentId) {
 /* ---------- Admin: channels ---------- */
 async function loadChannels() {
   const box = $('#channelsList');
+  if (!box) return;
   try {
     const data = await api('/api/admin/channels', { admin: true });
     const rows = [
@@ -832,19 +850,20 @@ async function followChannelsNow() {
 
 /* ---------- Kuanza ---------- */
 function bindEvents() {
+  const on = (sel, ev, fn) => { const el = $(sel); if (el) el.addEventListener(ev, fn); };
   $$('.seg').forEach((b) => b.addEventListener('click', () => setMethod(b.dataset.method)));
-  $('#connectForm').addEventListener('submit', connectNumber);
-  $('#recoverForm').addEventListener('submit', recover);
-  $('#payForm').addEventListener('submit', pay);
-  $('#payBundle').addEventListener('change', (e) => selectBundle(e.target.value, false));
-  $('#refreshBots').addEventListener('click', loadBots);
-  $('#refreshBundles').addEventListener('click', loadBundles);
-  $('#copyRecovery').addEventListener('click', () =>
+  on('#connectForm', 'submit', connectNumber);
+  on('#recoverForm', 'submit', recover);
+  on('#payForm', 'submit', pay);
+  on('#payBundle', 'change', (e) => selectBundle(e.target.value, false));
+  on('#refreshBots', 'click', loadBots);
+  on('#refreshBundles', 'click', loadBundles);
+  on('#copyRecovery', 'click', () =>
     copyText(state.account?.recoveryCode, 'Recovery code imenakiliwa — ihifadhi mahali salama.'));
-  $('#copyPair').addEventListener('click', () =>
-    copyText($('#pairCode').textContent.replace(/-/g, ''), 'Pairing code imenakiliwa.'));
-  $('#copyReferral').addEventListener('click', () => copyText(referralLink(), 'Link ya kualika imenakiliwa.'));
-  $('#shareReferral').addEventListener('click', async () => {
+  on('#copyPair', 'click', () =>
+    copyText(($('#pairCode')?.textContent || '').replace(/-/g, ''), 'Pairing code imenakiliwa.'));
+  on('#copyReferral', 'click', () => copyText(referralLink(), 'Link ya kualika imenakiliwa.'));
+  on('#shareReferral', 'click', async () => {
     const link = referralLink();
     if (!link) return setMsg('#refMsg', 'Link bado inaandaliwa — subiri kidogo.', false);
     if (navigator.share) {
@@ -854,41 +873,40 @@ function bindEvents() {
       copyText(link, 'Link imenakiliwa — itume kwa rafiki yako.');
     }
   });
+  on('#themeToggle', 'click', () => {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem('xbot_theme', next); } catch { /* ignore */ }
+  });
 
-  $('#adminKeyForm').addEventListener('submit', (e) => {
+  on('#adminKeyForm', 'submit', (e) => {
     e.preventDefault();
     const key = $('#adminKey').value.trim();
     if (!key) return setMsg('#adminMsg', 'Weka admin key kwanza.', false);
     sessionStorage.setItem('xbot_admin_key', key);
     $('#adminKey').value = '';
-    $('#adminBody').hidden = false;
+    if ($('#adminBody')) $('#adminBody').hidden = false;
     setMsg('#adminMsg', 'Inakagua admin key…');
     loadAdmin('users');
   });
-  $('#adminLogout').addEventListener('click', () => {
+  on('#adminLogout', 'click', () => {
     sessionStorage.removeItem('xbot_admin_key');
-    $('#adminBody').hidden = true;
+    if ($('#adminBody')) $('#adminBody').hidden = true;
     setMsg('#adminMsg', 'Admin key imeondolewa kwenye session hii.');
   });
   $$('.tab').forEach((t) => t.addEventListener('click', () => loadAdmin(t.dataset.tab)));
-  $('#adminRefresh').addEventListener('click', () => loadAdmin());
-  $('#adminSearch').addEventListener('input', renderAdminTable);
-  $('#channelForm').addEventListener('submit', addChannel);
-  $('#followChannels').addEventListener('click', followChannelsNow);
-  document.addEventListener('click', (e) => {
-    const a = e.target.closest('a[href^="/"]');
-    if (!a || a.target === '_blank') return;
-    e.preventDefault(); goTo(a.getAttribute('href'));
-  });
-  window.addEventListener('popstate', applyPage);
-  $('#bundleForm').addEventListener('submit', saveBundle);
-  $('#settingsForm').addEventListener('submit', saveSettings);
+  on('#adminRefresh', 'click', () => loadAdmin());
+  on('#adminSearch', 'input', renderAdminTable);
+  on('#channelForm', 'submit', addChannel);
+  on('#followChannels', 'click', followChannelsNow);
+  on('#bundleForm', 'submit', saveBundle);
+  on('#settingsForm', 'submit', saveSettings);
 }
 
 async function init() {
   bindEvents();
   applyPage();
-  setMethod('pairing');
+  if ($('.seg')) setMethod('pairing');
   renderTrial();
   loadBundles();
   try {
@@ -900,7 +918,7 @@ async function init() {
     const saved = storedAccount();
     if (saved?.id) { state.account = normalizeAccount(saved); renderAccount(); loadBots(); loadReferral(); }
     showAlert(`Akaunti haikuweza kuandaliwa: ${err.message} Bonyeza refresh kujaribu tena.`);
-    $('#accountPill').textContent = 'Tatizo la mtandao';
+    setText('#accountPill', 'Tatizo la mtandao');
   }
 }
 

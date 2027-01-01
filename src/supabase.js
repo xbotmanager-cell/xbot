@@ -22,10 +22,16 @@ export class Supabase {
           signal: AbortSignal.timeout(30000),
         });
         const text = await res.text();
-        if (!res.ok) throw new Error(`Supabase ${method} ${table} HTTP ${res.status} ${text.slice(0, 200)}`);
+        if (!res.ok) {
+          const err = new Error(`Supabase ${method} ${table} HTTP ${res.status} ${text.slice(0, 200)}`);
+          err.status = res.status;
+          throw err;
+        }
         return text ? JSON.parse(text) : null;
       } catch (e) {
         lastErr = e;
+        const retryable = !e.status || e.status === 429 || e.status >= 500;
+        if (!retryable) throw e;
         if (attempt < 4) await new Promise(r => setTimeout(r, attempt * 1000));
       }
     }

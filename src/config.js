@@ -1,10 +1,10 @@
 export function loadConfig(env = process.env) {
   const cfg = {
-    supabaseUrl: (env.SUPABASE_URL || '').replace(/\/$/, ''),
-    supabaseKey: env.SUPABASE_SERVICE_ROLE_KEY || '',
-    harakaKey: env.HARAKAPAY_API_KEY || '',
-    groqApiKey: env.GROQ_API_KEY || '',
-    adminKey: env.ADMIN_KEY || '',
+    supabaseUrl: (env.SUPABASE_URL || '').trim().replace(/\/$/, ''),
+    supabaseKey: (env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
+    harakaKey: (env.HARAKAPAY_API_KEY || '').trim(),
+    groqApiKey: (env.GROQ_API_KEY || '').trim(),
+    adminKey: (env.ADMIN_KEY || '').trim(),
     port: Number(env.PORT || 3000),
   };
   const missing = [];
