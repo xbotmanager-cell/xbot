@@ -1,0 +1,1713 @@
+// XBOT commands — Baileys WhatsApp bot. Node ESM, no build step.
+// Export: COMMANDS, countCommands(), handleCommand(ctx)
+// ctx = { sock, msg, jid, sender, text, args, prefix, settings, store, session }
+//       (+ optional cmd, account, groqApiKey from the platform entry point)
+// Settings come from ctx.settings (Supabase xbot_settings); only defaults live here.
+// Optional deps are loaded lazily: qrcode (QR), sharp (sticker WebP conversion),
+// @whiskeysockets/baileys (media download). Everything else is Node built-ins + fetch.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { withForwardedFromChannel } from './channels.js';
+
+const STARTED_AT = Date.now();
+const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50 };
+const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Owner'];
+
+// In-memory state (games, warnings). Settings/toggles/bans persist via ctx.store when present.
+const state = { games: new Map(), warnings: new Map(), stopwatch: new Map() };
+
+// ---------- small helpers ----------
+const pick = a => a[Math.floor(Math.random() * a.length)];
+const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
+const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const userPart = jid => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
+const toJid = v => (/^\d+@(s\.whatsapp\.net|g\.us|lid)$/.test(String(v)) ? String(v) : `${String(v).replace(/\D/g, '')}@s.whatsapp.net`);
+const fmtNum = n => (Number.isFinite(n) ? Number(n.toFixed(6)).toLocaleString('en-US', { maximumFractionDigits: 6 }) : String(n));
+const hashCode = s => { let h = 2166136261; for (const c of String(s)) { h ^= c.codePointAt(0); h = Math.imul(h, 16777619); } return Math.abs(h); };
+const esc = s => String(s ?? '');
+
+function setting(ctx, key, fallback) {
+  const s = ctx.settings || {};
+  const snake = key.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`);
+  return s[key] ?? s[snake] ?? DEFAULTS[snake] ?? DEFAULTS[key] ?? fallback;
+}
+const botName = ctx => setting(ctx, 'botName', 'XBOT');
+const prefixOf = ctx => ctx.prefix || setting(ctx, 'prefix', '.');
+const isGroup = ctx => String(ctx.jid || '').endsWith('@g.us');
+
+// Every bot message carries forwarded-from-channel context
+// (isForwarded + forwardingScore 999 + forwardedNewsletterMessageInfo),
+// so WhatsApp shows "Forwarded many times" + "View channel".
+const send = (ctx, content) =>
+  ctx.sock.sendMessage(ctx.jid, withForwardedFromChannel(ctx.settings || {}, content), { quoted: ctx.msg });
+const reply = (ctx, text, extra = {}) => send(ctx, { text, ...extra });
+const usage = (ctx, u) => reply(ctx, `Usage: ${prefixOf(ctx)}${u}`);
+const fail = (ctx, text) => reply(ctx, `❌ ${text}`);
+
+function box(title, lines) {
+  return [`╭─「 ${title} 」`, ...lines.map(l => (l ? `│ ${l}` : '│')), '╰─'].join('\n');
+}
+// INFO BOT tree style (screenshot): clean rounded tree rows.
+const treeRow = (label, value) => `𖣘 ➤ *${label}:* ${value}`;
+function treeBox(title, rows) {
+  return [`╭─「 ${title} 」`, ...rows.map(r => (r ? `│ ${r}` : '│')), '╰─'].join('\n');
+}
+function wrapNames(names, width = 36) {
+  const rows = []; let row = '';
+  for (const n of names) {
+    if (row && (row + ' · ' + n).length > width) { rows.push(row); row = n; }
+    else row = row ? `${row} · ${n}` : n;
+  }
+  if (row) rows.push(row);
+  return rows;
+}
+function uptimeText() {
+  let s = Math.floor((Date.now() - STARTED_AT) / 1000);
+  const d = Math.floor(s / 86400); s %= 86400;
+  const h = Math.floor(s / 3600); s %= 3600;
+  const m = Math.floor(s / 60); s %= 60;
+  return [d && `${d}d`, h && `${h}h`, m && `${m}m`, `${s}s`].filter(Boolean).join(' ');
+}
+function dateIn(tz, date = new Date()) {
+  return new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }).format(date);
+}
+
+// ---------- network ----------
+async function fetchWithTimeout(url, opts = {}, ms = 15000) {
+  return fetch(url, { ...opts, signal: AbortSignal.timeout(ms), headers: { 'User-Agent': 'XBOT/1.0', ...(opts.headers || {}) } });
+}
+async function fetchJson(url, opts) {
+  const res = await fetchWithTimeout(url, opts);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+async function fetchText(url, opts) {
+  const res = await fetchWithTimeout(url, opts);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
+}
+// Run an API lookup; on failure send one clean message instead of crashing.
+async function api(ctx, label, fn) {
+  try { return await fn(); }
+  catch { await fail(ctx, `Could not fetch ${label} right now. Try again later.`); return undefined; }
+}
+
+// ---------- message / media helpers ----------
+function contextInfo(ctx) {
+  const m = ctx.msg?.message || {};
+  return m.extendedTextMessage?.contextInfo || m.imageMessage?.contextInfo || m.videoMessage?.contextInfo || m.stickerMessage?.contextInfo || {};
+}
+function quotedOf(ctx) {
+  const ci = contextInfo(ctx);
+  if (!ci.quotedMessage) return null;
+  return { message: ci.quotedMessage, id: ci.stanzaId, participant: ci.participant };
+}
+function mediaOf(message) {
+  if (!message) return null;
+  for (const type of ['imageMessage', 'videoMessage', 'stickerMessage', 'audioMessage', 'documentMessage']) {
+    if (message[type]) return { type, data: message[type] };
+  }
+  return null;
+}
+async function downloadMedia(ctx, sourceMsg, media) {
+  if (typeof ctx.sock.downloadMediaMessage === 'function') return ctx.sock.downloadMediaMessage(sourceMsg, media);
+  const baileys = await import('@whiskeysockets/baileys');
+  return baileys.downloadMediaMessage(sourceMsg, 'buffer', {}, { logger: console, reuploadRequest: ctx.sock.updateMediaMessage });
+}
+// Buffer of the quoted (or directly sent) media, or null after replying why not.
+async function quotedBuffer(ctx, kinds, hint) {
+  const q = quotedOf(ctx);
+  const direct = mediaOf(ctx.msg?.message);
+  const media = q ? mediaOf(q.message) : direct;
+  if (!media || (kinds && !kinds.includes(media.type))) { await fail(ctx, hint); return null; }
+  const sourceMsg = q
+    ? { key: { remoteJid: ctx.jid, id: q.id, participant: q.participant }, message: q.message }
+    : ctx.msg;
+  try {
+    const buf = await downloadMedia(ctx, sourceMsg, media);
+    if (!buf?.length) throw new Error('empty');
+    return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  } catch { await fail(ctx, 'Could not download that media. Try sending it again.'); return null; }
+}
+function targetsOf(ctx) {
+  const mentioned = contextInfo(ctx).mentionedJid || [];
+  const fromArgs = (ctx.args || []).filter(a => /^@?\+?\d{7,15}$/.test(a)).map(toJid);
+  const q = quotedOf(ctx);
+  const all = [...mentioned, ...fromArgs, ...(q?.participant ? [q.participant] : [])];
+  return [...new Set(all)];
+}
+const mentionText = jids => jids.map(j => `@${userPart(j)}`).join(' ');
+
+// ---------- owner / admin ----------
+function isOwner(ctx) {
+  if (ctx.msg?.key?.fromMe) return true;
+  const me = userPart(ctx.sender);
+  if (!me) return false;
+  const owners = [setting(ctx, 'ownerNumber'), setting(ctx, 'owner'), ...(setting(ctx, 'ownerNumbers', []) || []), ctx.session?.number, userPart(ctx.sock?.user?.id)];
+  return owners.filter(Boolean).some(o => userPart(o) === me);
+}
+async function requireOwner(ctx) {
+  if (isOwner(ctx)) return true;
+  await fail(ctx, 'This command is for the bot owner only.');
+  return false;
+}
+async function groupMeta(ctx) {
+  if (!isGroup(ctx)) { await fail(ctx, 'This command works in a group only.'); return null; }
+  try { return await ctx.sock.groupMetadata(ctx.jid); }
+  catch { await fail(ctx, 'Could not load group info.'); return null; }
+}
+const isAdminJid = (meta, jid) => (meta?.participants || []).some(p =>
+  [p.id, p.jid, p.phoneNumber, p.lid].filter(Boolean).some(id => userPart(id) === userPart(jid)) && (p.admin === 'admin' || p.admin === 'superadmin'));
+// Guard for group admin commands. botAdmin=true also requires XBOT to be admin.
+async function requireAdmin(ctx, { botAdmin = true } = {}) {
+  const meta = await groupMeta(ctx);
+  if (!meta) return null;
+  if (!isAdminJid(meta, ctx.sender) && !isOwner(ctx)) { await fail(ctx, 'Group admins only.'); return null; }
+  if (botAdmin && !isAdminJid(meta, ctx.sock?.user?.id)) { await fail(ctx, `Make ${botName(ctx)} a group admin first.`); return null; }
+  return meta;
+}
+async function saveSetting(ctx, key, value) {
+  ctx.settings = ctx.settings || {};
+  ctx.settings[key] = value;
+  try {
+    if (typeof ctx.store?.setSetting === 'function') await ctx.store.setSetting(key, value);
+    else if (typeof ctx.store?.set === 'function') await ctx.store.set(key, value);
+  } catch { /* setting still applies for this run */ }
+}
+async function setGroupToggle(ctx, name, value) {
+  const key = `group_${name}`;
+  const map = { ...(setting(ctx, key, {}) || {}), [ctx.jid]: value };
+  await saveSetting(ctx, key, map);
+  return value;
+}
+const getGroupToggle = (ctx, name) => Boolean((setting(ctx, `group_${name}`, {}) || {})[ctx.jid]);
+
+// ---------- registry ----------
+export const COMMANDS = [];
+const byName = new Map();
+function def(category, name, description, usageText, run, aliases = []) {
+  if (byName.has(name)) throw new Error(`Duplicate command: ${name}`);
+  const cmd = { name, aliases, category, description, usage: usageText, run };
+  COMMANDS.push(cmd);
+  byName.set(name, cmd);
+  for (const a of aliases) if (!byName.has(a)) byName.set(a, cmd);
+  return cmd;
+}
+export function countCommands() { return COMMANDS.length; }
+const inCategory = cat => COMMANDS.filter(c => c.category === cat);
+
+const CATEGORY_ICONS = { General:'🌐', AI:'🤖', Group:'👥', Media:'🎬', 'Fun & Games':'🎮',
+  Tools:'🛠️', Converters:'🔄', Math:'🧮', Clocks:'🕐', 'Search & Info':'🔎', Owner:'👑' };
+export function categoryMenu(ctx, cat) {
+  const p = prefixOf(ctx);
+  const lines = wrapNames(inCategory(cat).map(c => `${p}${c.name}`), 34);
+  return treeBox(`${CATEGORY_ICONS[cat] || '✦'} ${String(cat).toUpperCase()}`, [
+    ...lines.map(l => `𖣘 ➤ ${l}`),
+    '',
+    treeRow('HELP', `${p}help <command>`),
+    treeRow('BACK', `${p}menu`),
+  ]);
+}
+export function mainMenu(ctx) {
+  const p = prefixOf(ctx);
+  const tz = setting(ctx, 'timezone');
+  const now = new Date();
+  const today = new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'long' }).format(now);
+  const date = new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: '2-digit', month: '2-digit', year: 'numeric' }).format(now);
+  const owner = setting(ctx, 'ownerName', 'MICKNELLA');
+  return [
+    treeBox('INFO BOT', [
+      treeRow('OWNER', owner),
+      treeRow('VERSION', setting(ctx, 'version', '1.0.0')),
+      treeRow('COMMANDS', countCommands()),
+      treeRow('PREFIX', p),
+      treeRow('TODAY', today),
+      treeRow('DATE', date),
+      treeRow('UPTIME', uptimeText()),
+      treeRow('RUNTIME', process.version),
+      treeRow('STATUS', 'Online'),
+    ]),
+    '',
+    treeBox('CATEGORIES', CATEGORIES.flatMap(cat => [
+      `𖣘 ➤ ${CATEGORY_ICONS[cat] || '✦'} *${String(cat).toUpperCase()}* — ${inCategory(cat).length}`,
+      `     ${p}menu ${cat.split(' ')[0].toLowerCase()}`,
+    ])),
+    '',
+    treeBox('QUICK START', [
+      `𖣘 ➤ ${p}allmenu — every command`,
+      `𖣘 ➤ ${p}help <command> — how it works`,
+      `𖣘 ➤ ${p}ping — check speed`,
+      `𖣘 ➤ ${p}ai <text> — ask AI`,
+    ]),
+  ].join('\n');
+}
+let menuImageCache;
+function menuImage() {
+  if (menuImageCache === undefined) {
+    try { menuImageCache = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'xbot.webp')); }
+    catch { menuImageCache = null; }
+  }
+  return menuImageCache;
+}
+// Menu as XBOT image + clean caption, forwarded-from-channel context.
+export async function sendMenu(ctx, text) {
+  const img = menuImage();
+  const mentions = userPart(ctx.sender) ? [toJid(ctx.sender)] : undefined;
+  if (img) return send(ctx, { image: img, caption: text, mentions });
+  return send(ctx, { text, mentions });
+}
+
+// ---------- General ----------
+def('General', 'menu', 'Show the main menu, or one category', 'menu [category]', async ctx => {
+  const wanted = (ctx.argText || '').toLowerCase();
+  const cat = CATEGORIES.find(c => c.toLowerCase() === wanted || c.split(' ')[0].toLowerCase() === wanted);
+  return sendMenu(ctx, cat ? categoryMenu(ctx, cat) : mainMenu(ctx));
+}, ['start']);
+def('General', 'allmenu', 'Show every command', 'allmenu', async ctx => {
+  const p = prefixOf(ctx);
+  const parts = [box(botName(ctx), [`Prefix: ${p}   Commands: ${countCommands()}`])];
+  for (const cat of CATEGORIES) parts.push(categoryMenu(ctx, cat));
+  return reply(ctx, parts.join('\n\n'));
+});
+def('General', 'help', 'Explain a command or category', 'help <command|category>', async ctx => {
+  const q = (ctx.argText || '').toLowerCase().replace(new RegExp(`^\\${prefixOf(ctx)}`), '');
+  if (!q) return reply(ctx, mainMenu(ctx));
+  const cat = CATEGORIES.find(c => c.toLowerCase() === q || c.split(' ')[0].toLowerCase() === q);
+  if (cat) return reply(ctx, categoryMenu(ctx, cat));
+  const cmd = byName.get(q);
+  if (!cmd) return fail(ctx, `No command called "${q}". Try ${prefixOf(ctx)}allmenu`);
+  const p = prefixOf(ctx);
+  return reply(ctx, box(`${p}${cmd.name}`, [
+    cmd.description, '', `Usage: ${p}${cmd.usage}`, `Category: ${cmd.category}`,
+    ...(cmd.aliases.length ? [`Aliases: ${cmd.aliases.map(a => p + a).join(', ')}`] : []),
+  ]));
+});
+def('General', 'categories', 'List command categories with counts', 'categories', ctx =>
+  reply(ctx, box(`${botName(ctx)} Categories`, CATEGORIES.map(c => `${c} — ${inCategory(c).length}`))));
+for (const cat of CATEGORIES) {
+  const slug = cat.split(' ')[0].toLowerCase().replace(/[^a-z]/g, '');
+  def('General', `${slug}menu`, `Show the ${cat} menu`, `${slug}menu`, ctx => reply(ctx, categoryMenu(ctx, cat)));
+}
+def('General', 'ping', 'Check the bot is responding', 'ping', async ctx => {
+  const t = Date.now();
+  await reply(ctx, 'Pong!');
+  return reply(ctx, `Response time: ${Date.now() - t} ms`);
+});
+def('General', 'alive', 'Check the bot is online', 'alive', ctx =>
+  reply(ctx, box(botName(ctx), ['Status: Online', `Uptime: ${uptimeText()}`, `Commands: ${countCommands()}`])));
+def('General', 'botinfo', 'Bot name, prefix, uptime and command count', 'botinfo', ctx =>
+  reply(ctx, box(botName(ctx), [
+    `Prefix: ${prefixOf(ctx)}`, `Commands: ${countCommands()}`, `Uptime: ${uptimeText()}`,
+    `Number: ${userPart(ctx.sock?.user?.id) || ctx.session?.number || 'unknown'}`,
+    `Timezone: ${setting(ctx, 'timezone')}`,
+  ])));
+def('General', 'uptime', 'How long the bot has been running', 'uptime', ctx => reply(ctx, `${botName(ctx)} uptime: ${uptimeText()}`));
+def('General', 'version', 'Bot and Node version', 'version', ctx =>
+  reply(ctx, `${botName(ctx)} ${setting(ctx, 'version', '1.0.0')} · Node ${process.version}`));
+def('General', 'speed', 'Measure reply speed', 'speed', async ctx => {
+  const t = process.hrtime.bigint();
+  await reply(ctx, 'Measuring…');
+  return reply(ctx, `Speed: ${Number(process.hrtime.bigint() - t) / 1e6 < 1 ? '<1' : Math.round(Number(process.hrtime.bigint() - t) / 1e6)} ms`);
+});
+def('General', 'owner', 'Show the bot owner contact', 'owner', ctx => {
+  const owner = setting(ctx, 'ownerNumber') || setting(ctx, 'owner') || ctx.session?.number;
+  return reply(ctx, owner ? `Owner: https://wa.me/${userPart(owner)}` : 'No owner number is set in settings yet.');
+});
+def('General', 'support', 'Show the support link', 'support', ctx => {
+  const link = setting(ctx, 'supportLink') || setting(ctx, 'support_link');
+  return reply(ctx, link ? `Support: ${link}` : 'No support link is set in settings yet.');
+});
+def('General', 'prefix', 'Show the current prefix', 'prefix', ctx => reply(ctx, `Prefix: ${prefixOf(ctx)}`));
+def('General', 'totalcommands', 'Count all commands', 'totalcommands', ctx =>
+  reply(ctx, `${botName(ctx)} has ${countCommands()} commands in ${CATEGORIES.length} categories.`), ['commandcount']);
+def('General', 'whoami', 'Show your number and chat type', 'whoami', ctx =>
+  reply(ctx, box('You', [`Number: ${userPart(ctx.sender)}`, `Chat: ${isGroup(ctx) ? 'Group' : 'Private'}`, `Owner: ${isOwner(ctx) ? 'Yes' : 'No'}`])));
+def('General', 'myjid', 'Show your WhatsApp JID', 'myjid', ctx => reply(ctx, `Your JID: ${ctx.sender}`));
+def('General', 'chatid', 'Show this chat JID', 'chatid', ctx => reply(ctx, `Chat JID: ${ctx.jid}`));
+def('General', 'sessioninfo', 'Show this bot session number and status', 'sessioninfo', ctx =>
+  reply(ctx, box('Session', [
+    `Number: ${ctx.session?.number || userPart(ctx.sock?.user?.id) || 'unknown'}`,
+    `Status: ${ctx.session?.status || 'connected'}`,
+  ])));
+def('General', 'myaccount', 'Show your trial / paid-until dates', 'myaccount', ctx => {
+  const a = ctx.account;
+  if (!a) return reply(ctx, 'No account info is attached to this session.');
+  const fmt = d => (d ? new Date(d).toLocaleDateString('en-GB') : '—');
+  return reply(ctx, box('My Account', [`Trial ends: ${fmt(a.trial_ends_at)}`, `Paid until: ${fmt(a.paid_until)}`, `Extra numbers: ${a.extra_numbers ?? 0}`]));
+}, ['plan', 'account']);
+
+// ---------- AI (Groq) ----------
+async function askGroq(ctx, system, prompt) {
+  const key = ctx.groqApiKey || setting(ctx, 'groqApiKey') || process.env.GROQ_API_KEY;
+  if (!key) { await fail(ctx, 'AI is not set up yet. The owner must add GROQ_API_KEY.'); return null; }
+  const model = setting(ctx, 'groqModel') || process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+  try {
+    const data = await fetchJson('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model, messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }], temperature: 0.7 }),
+    });
+    return data.choices?.[0]?.message?.content?.trim() || null;
+  } catch { await fail(ctx, 'AI request failed. Try again in a moment.'); return null; }
+}
+function aiCommand(name, description, usageText, system, wrap = t => t, aliases = []) {
+  def('AI', name, description, usageText, async ctx => {
+    if (!ctx.argText) return usage(ctx, usageText);
+    const out = await askGroq(ctx, system, wrap(ctx.argText));
+    if (out) return reply(ctx, out.slice(0, 6000));
+  }, aliases);
+}
+aiCommand('ai', 'Ask AI anything', 'ai <question>', 'You are XBOT AI. Answer clearly and helpfully in the language the user used. Keep it concise for WhatsApp.');
+aiCommand('ask', 'Ask AI a question', 'ask <question>', 'You are XBOT AI. Answer the question directly and correctly. Keep it concise.');
+aiCommand('gpt', 'Chat with AI', 'gpt <message>', 'You are a friendly AI assistant chatting on WhatsApp. Reply naturally and briefly.', t => t, ['chatgpt']);
+aiCommand('summarize', 'Summarize text', 'summarize <text>', 'Summarize the text in a few short bullet points. Keep the key facts only.');
+aiCommand('rewrite', 'Rewrite text better', 'rewrite <text>', 'Rewrite the text so it is clearer and more polished. Keep the same meaning and language. Return only the rewritten text.');
+aiCommand('grammar', 'Fix grammar and spelling', 'grammar <text>', 'Fix grammar and spelling. Return only the corrected text.');
+aiCommand('explain', 'Explain something simply', 'explain <topic>', 'Explain the topic simply, like to a beginner, with one short example.');
+aiCommand('poem', 'Write a poem', 'poem <topic>', 'Write a short, beautiful poem about the topic. 8-12 lines.');
+aiCommand('story', 'Write a short story', 'story <idea>', 'Write a short entertaining story from the idea. Under 300 words.');
+aiCommand('caption', 'Write a social media caption', 'caption <topic>', 'Write 3 short catchy captions with hashtags for the topic.');
+aiCommand('code', 'Write or explain code', 'code <request>', 'You are a senior programmer. Give clean working code with a one-line explanation. Use code blocks.');
+aiCommand('brainstorm', 'Brainstorm ideas', 'brainstorm <topic>', 'Give 10 practical, creative ideas as a numbered list.');
+aiCommand('writeemail', 'Write an email', 'writeemail <details>', 'Write a polite, professional email from the details. Include subject line.');
+aiCommand('essay', 'Write a short essay', 'essay <topic>', 'Write a clear short essay with introduction, body and conclusion. Under 400 words.');
+aiCommand('roast', 'Funny light roast', 'roast <name or thing>', 'Write a funny, light-hearted roast. Keep it clean and friendly, never hateful.');
+aiCommand('advice', 'Get advice on a problem', 'advice <problem>', 'Give practical, kind advice in short steps.');
+
+// ---------- Group ----------
+async function participantsAction(ctx, action, verb) {
+  if (!(await requireAdmin(ctx))) return;
+  const targets = targetsOf(ctx);
+  if (!targets.length) return usage(ctx, `${ctx.cmdName} @user or ${ctx.cmdName} 2557xxxxxxxx`);
+  try {
+    await ctx.sock.groupParticipantsUpdate(ctx.jid, targets, action);
+    return reply(ctx, `✅ ${verb}: ${mentionText(targets)}`, { mentions: targets });
+  } catch { return fail(ctx, `Could not ${action} that user. Check the number and my admin rights.`); }
+}
+def('Group', 'kick', 'Remove a member from the group', 'kick @user', ctx => participantsAction(ctx, 'remove', 'Removed'), ['remove']);
+def('Group', 'add', 'Add a member by number', 'add 2557xxxxxxxx', ctx => participantsAction(ctx, 'add', 'Added'));
+def('Group', 'promote', 'Make a member admin', 'promote @user', ctx => participantsAction(ctx, 'promote', 'Promoted'));
+def('Group', 'demote', 'Remove admin from a member', 'demote @user', ctx => participantsAction(ctx, 'demote', 'Demoted'));
+async function groupSetting(ctx, value, text) {
+  if (!(await requireAdmin(ctx))) return;
+  try { await ctx.sock.groupSettingUpdate(ctx.jid, value); return reply(ctx, text); }
+  catch { return fail(ctx, 'Could not change that group setting.'); }
+}
+def('Group', 'mute', 'Only admins can send messages', 'mute', ctx => groupSetting(ctx, 'announcement', '🔇 Group muted. Only admins can send messages.'));
+def('Group', 'unmute', 'Everyone can send messages', 'unmute', ctx => groupSetting(ctx, 'not_announcement', '🔊 Group unmuted. Everyone can send messages.'));
+def('Group', 'close', 'Close the group (admins only)', 'close', ctx => groupSetting(ctx, 'announcement', '🔒 Group closed. Only admins can send messages.'));
+def('Group', 'open', 'Open the group for everyone', 'open', ctx => groupSetting(ctx, 'not_announcement', '🔓 Group open. Everyone can send messages.'));
+def('Group', 'tagall', 'Mention every member', 'tagall [message]', async ctx => {
+  const meta = await requireAdmin(ctx, { botAdmin: false });
+  if (!meta) return;
+  const mentions = meta.participants.map(p => p.id);
+  return reply(ctx, `${ctx.argText || 'Attention everyone!'}\n\n${mentionText(mentions)}`, { mentions });
+}, ['everyone']);
+def('Group', 'hidetag', 'Mention everyone silently', 'hidetag <message>', async ctx => {
+  const meta = await requireAdmin(ctx, { botAdmin: false });
+  if (!meta) return;
+  if (!ctx.argText) return usage(ctx, 'hidetag <message>');
+  return reply(ctx, ctx.argText, { mentions: meta.participants.map(p => p.id) });
+});
+def('Group', 'tagadmins', 'Mention all group admins', 'tagadmins [message]', async ctx => {
+  const meta = await groupMeta(ctx);
+  if (!meta) return;
+  const mentions = meta.participants.filter(p => p.admin).map(p => p.id);
+  return reply(ctx, `${ctx.argText || 'Admins, please check this.'}\n\n${mentionText(mentions)}`, { mentions });
+});
+def('Group', 'groupinfo', 'Show group name, members and admins', 'groupinfo', async ctx => {
+  const meta = await groupMeta(ctx);
+  if (!meta) return;
+  const admins = meta.participants.filter(p => p.admin).length;
+  return reply(ctx, box('Group Info', [
+    `Name: ${meta.subject}`, `Members: ${meta.participants.length}`, `Admins: ${admins}`,
+    `Created: ${meta.creation ? new Date(meta.creation * 1000).toLocaleDateString('en-GB') : '—'}`,
+    ...(meta.desc ? ['', meta.desc.slice(0, 300)] : []),
+  ]));
+});
+def('Group', 'admins', 'List group admins', 'admins', async ctx => {
+  const meta = await groupMeta(ctx);
+  if (!meta) return;
+  const mentions = meta.participants.filter(p => p.admin).map(p => p.id);
+  return reply(ctx, `Group admins (${mentions.length}):\n${mentionText(mentions)}`, { mentions });
+});
+def('Group', 'members', 'Count group members', 'members', async ctx => {
+  const meta = await groupMeta(ctx);
+  if (meta) return reply(ctx, `Members: ${meta.participants.length} · Admins: ${meta.participants.filter(p => p.admin).length}`);
+});
+def('Group', 'link', 'Get the group invite link', 'link', async ctx => {
+  if (!(await requireAdmin(ctx))) return;
+  try { return reply(ctx, `Group link:\nhttps://chat.whatsapp.com/${await ctx.sock.groupInviteCode(ctx.jid)}`); }
+  catch { return fail(ctx, 'Could not get the group link.'); }
+}, ['grouplink', 'invite']);
+def('Group', 'revoke', 'Reset the group invite link', 'revoke', async ctx => {
+  if (!(await requireAdmin(ctx))) return;
+  try { return reply(ctx, `New group link:\nhttps://chat.whatsapp.com/${await ctx.sock.groupRevokeInvite(ctx.jid)}`); }
+  catch { return fail(ctx, 'Could not reset the group link.'); }
+}, ['resetlink']);
+def('Group', 'setgroupname', 'Change the group name', 'setgroupname <name>', async ctx => {
+  if (!(await requireAdmin(ctx))) return;
+  if (!ctx.argText) return usage(ctx, 'setgroupname <name>');
+  try { await ctx.sock.groupUpdateSubject(ctx.jid, ctx.argText); return reply(ctx, `✅ Group name changed to: ${ctx.argText}`); }
+  catch { return fail(ctx, 'Could not change the group name.'); }
+});
+def('Group', 'setgroupdesc', 'Change the group description', 'setgroupdesc <text>', async ctx => {
+  if (!(await requireAdmin(ctx))) return;
+  if (!ctx.argText) return usage(ctx, 'setgroupdesc <text>');
+  try { await ctx.sock.groupUpdateDescription(ctx.jid, ctx.argText); return reply(ctx, '✅ Group description updated.'); }
+  catch { return fail(ctx, 'Could not change the group description.'); }
+});
+def('Group', 'setgrouppp', 'Set group picture from a quoted image', 'setgrouppp (quote an image)', async ctx => {
+  if (!(await requireAdmin(ctx))) return;
+  const buf = await quotedBuffer(ctx, ['imageMessage'], 'Quote an image, then send this command.');
+  if (!buf) return;
+  try { await ctx.sock.updateProfilePicture(ctx.jid, buf); return reply(ctx, '✅ Group picture updated.'); }
+  catch { return fail(ctx, 'Could not update the group picture.'); }
+});
+def('Group', 'leave', 'Bot leaves this group (admins/owner)', 'leave', async ctx => {
+  if (!(await requireAdmin(ctx, { botAdmin: false }))) return;
+  await reply(ctx, 'Goodbye! 👋');
+  return ctx.sock.groupLeave(ctx.jid);
+});
+def('Group', 'join', 'Bot joins a group from an invite link/code', 'join <invite link>', async ctx => {
+  if (!ctx.argText) return usage(ctx, 'join <invite link>');
+  const code = ctx.argText.split('/').pop().split('?')[0].trim();
+  try { await ctx.sock.groupAcceptInvite(code); return reply(ctx, '✅ Joined the group.'); }
+  catch { return fail(ctx, 'Could not join. The invite link may be invalid or expired.'); }
+});
+def('Group', 'inviteinfo', 'Show info about a group invite link', 'inviteinfo <invite link>', async ctx => {
+  if (!ctx.argText) return usage(ctx, 'inviteinfo <invite link>');
+  const code = ctx.argText.split('/').pop().split('?')[0].trim();
+  try {
+    const info = await ctx.sock.groupGetInviteInfo(code);
+    return reply(ctx, box('Group Invite', [`Name: ${info.subject}`, `Members: ${info.size ?? info.participants?.length ?? '—'}`, `ID: ${info.id}`]));
+  } catch { return fail(ctx, 'Could not read that invite link.'); }
+});
+def('Group', 'ephemeral', 'Turn disappearing messages on/off', 'ephemeral on|off', async ctx => {
+  if (!(await requireAdmin(ctx))) return;
+  const on = /^(on|1|yes)$/i.test(ctx.argText || '');
+  const off = /^(off|0|no)$/i.test(ctx.argText || '');
+  if (!on && !off) return usage(ctx, 'ephemeral on|off');
+  try { await ctx.sock.groupToggleEphemeral(ctx.jid, on ? 7 * 86400 : 0); return reply(ctx, on ? '✅ Disappearing messages: 7 days.' : '✅ Disappearing messages off.'); }
+  catch { return fail(ctx, 'Could not change disappearing messages.'); }
+});
+for (const [name, label] of [['welcome', 'Welcome messages'], ['goodbye', 'Goodbye messages'], ['antilink', 'Anti-link']]) {
+  def('Group', name, `Turn ${label.toLowerCase()} on/off for this group`, `${name} on|off`, async ctx => {
+    if (!(await requireAdmin(ctx, { botAdmin: false }))) return;
+    const arg = (ctx.argText || '').toLowerCase();
+    if (!['on', 'off'].includes(arg)) return reply(ctx, `${label}: ${getGroupToggle(ctx, name) ? 'ON' : 'OFF'}\nUsage: ${prefixOf(ctx)}${name} on|off`);
+    await setGroupToggle(ctx, name, arg === 'on');
+    return reply(ctx, `✅ ${label}: ${arg.toUpperCase()}`);
+  });
+}
+def('Group', 'warn', 'Warn a member (kicked at the warn limit)', 'warn @user', async ctx => {
+  if (!(await requireAdmin(ctx))) return;
+  const [target] = targetsOf(ctx);
+  if (!target) return usage(ctx, 'warn @user');
+  const key = `${ctx.jid}:${target}`;
+  const count = (state.warnings.get(key) || 0) + 1;
+  const limit = Number(setting(ctx, 'warnLimit', 3)) || 3;
+  if (count >= limit) {
+    state.warnings.delete(key);
+    try { await ctx.sock.groupParticipantsUpdate(ctx.jid, [target], 'remove'); } catch { /* already gone */ }
+    return reply(ctx, `⚠️ @${userPart(target)} reached ${limit} warnings and was removed.`, { mentions: [target] });
+  }
+  state.warnings.set(key, count);
+  return reply(ctx, `⚠️ @${userPart(target)} warned (${count}/${limit}).`, { mentions: [target] });
+});
+def('Group', 'unwarn', 'Clear warnings for a member', 'unwarn @user', async ctx => {
+  if (!(await requireAdmin(ctx, { botAdmin: false }))) return;
+  const [target] = targetsOf(ctx);
+  if (!target) return usage(ctx, 'unwarn @user');
+  state.warnings.delete(`${ctx.jid}:${target}`);
+  return reply(ctx, `✅ Warnings cleared for @${userPart(target)}.`, { mentions: [target] });
+});
+def('Group', 'warnings', 'Show warnings for a member', 'warnings @user', async ctx => {
+  if (!isGroup(ctx)) return fail(ctx, 'This command works in a group only.');
+  const [target] = targetsOf(ctx);
+  if (!target) return usage(ctx, 'warnings @user');
+  return reply(ctx, `@${userPart(target)} has ${state.warnings.get(`${ctx.jid}:${target}`) || 0} warning(s).`, { mentions: [target] });
+});
+def('Group', 'delete', 'Delete a quoted message (bot must be admin)', 'delete (quote a message)', async ctx => {
+  if (!(await requireAdmin(ctx))) return;
+  const q = quotedOf(ctx);
+  if (!q?.id) return fail(ctx, 'Quote the message you want deleted.');
+  try {
+    await send(ctx, { delete: { remoteJid: ctx.jid, id: q.id, participant: q.participant, fromMe: false } });
+    return reply(ctx, '✅ Message deleted.');
+  } catch { return fail(ctx, 'Could not delete that message.'); }
+}, ['del']);
+def('Group', 'poll', 'Create a poll', 'poll Question | Option 1 | Option 2', async ctx => {
+  const parts = (ctx.argText || '').split('|').map(s => s.trim()).filter(Boolean);
+  if (parts.length < 3) return usage(ctx, 'poll Question | Option 1 | Option 2');
+  return send(ctx, { poll: { name: parts[0], values: parts.slice(1, 13), selectableCount: 1 } });
+});
+
+// ---------- Media ----------
+async function toStickerBuffer(buf) {
+  try {
+    const sharp = (await import('sharp')).default;
+    return await sharp(buf).resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } }).webp().toBuffer();
+  } catch { return buf; } // sharp optional: send the original buffer as the sticker
+}
+def('Media', 'sticker', 'Turn a quoted image into a sticker', 'sticker (quote an image)', async ctx => {
+  const buf = await quotedBuffer(ctx, ['imageMessage', 'videoMessage'], 'Quote an image, then send this command to make a sticker.');
+  if (!buf) return;
+  return send(ctx, { sticker: await toStickerBuffer(buf) });
+}, ['s', 'stiker']);
+def('Media', 'toimg', 'Turn a quoted sticker into an image', 'toimg (quote a sticker)', async ctx => {
+  const buf = await quotedBuffer(ctx, ['stickerMessage', 'imageMessage'], 'Quote a sticker, then send this command.');
+  if (buf) return send(ctx, { image: buf, caption: `Made with ${botName(ctx)}` });
+});
+def('Media', 'stickerinfo', 'Show quoted sticker details', 'stickerinfo (quote a sticker)', async ctx => {
+  const q = quotedOf(ctx);
+  const media = mediaOf(q?.message);
+  if (media?.type !== 'stickerMessage') return fail(ctx, 'Quote a sticker first.');
+  const d = media.data;
+  return reply(ctx, box('Sticker', [`Type: ${d.mimetype || 'image/webp'}`, `Animated: ${d.isAnimated ? 'Yes' : 'No'}`, `Size: ${d.fileLength ? `${Math.round(Number(d.fileLength) / 1024)} KB` : '—'}`]));
+});
+def('Media', 'imageinfo', 'Show quoted image details', 'imageinfo (quote an image)', async ctx => {
+  const q = quotedOf(ctx);
+  const media = mediaOf(q?.message) || mediaOf(ctx.msg?.message);
+  if (media?.type !== 'imageMessage') return fail(ctx, 'Quote an image first.');
+  const d = media.data;
+  return reply(ctx, box('Image', [
+    `Type: ${d.mimetype || '—'}`, `Size: ${d.fileLength ? `${Math.round(Number(d.fileLength) / 1024)} KB` : '—'}`,
+    `Dimensions: ${d.width || '?'} x ${d.height || '?'}`, ...(d.caption ? [`Caption: ${d.caption}`] : []),
+  ]));
+});
+def('Media', 'profilepic', 'Get a profile picture', 'profilepic [@user]', async ctx => {
+  const [target] = targetsOf(ctx);
+  const jid = target || ctx.sender;
+  try {
+    const url = await ctx.sock.profilePictureUrl(jid, 'image');
+    return send(ctx, { image: { url }, caption: `@${userPart(jid)}`, mentions: [jid] });
+  } catch { return fail(ctx, 'No profile picture found (it may be private).'); }
+}, ['getpp', 'pp']);
+async function sendImageUrl(ctx, url, caption) { return send(ctx, { image: { url }, caption }); }
+def('Media', 'meme', 'Get a random meme', 'meme', ctx => api(ctx, 'a meme', async () => {
+  const d = await fetchJson('https://meme-api.com/gimme');
+  return sendImageUrl(ctx, d.url, d.title || 'Meme');
+}));
+def('Media', 'cat', 'Get a random cat photo', 'cat', ctx => api(ctx, 'a cat photo', async () => {
+  const d = await fetchJson('https://api.thecatapi.com/v1/images/search');
+  return sendImageUrl(ctx, d[0].url, '🐱');
+}));
+def('Media', 'dog', 'Get a random dog photo', 'dog', ctx => api(ctx, 'a dog photo', async () => {
+  const d = await fetchJson('https://dog.ceo/api/breeds/image/random');
+  return sendImageUrl(ctx, d.message, '🐶');
+}));
+def('Media', 'fox', 'Get a random fox photo', 'fox', ctx => api(ctx, 'a fox photo', async () => {
+  const d = await fetchJson('https://randomfox.ca/floof/');
+  return sendImageUrl(ctx, d.image, '🦊');
+}));
+def('Media', 'duck', 'Get a random duck photo', 'duck', ctx => api(ctx, 'a duck photo', async () => {
+  const d = await fetchJson('https://random-d.uk/api/v2/random');
+  return sendImageUrl(ctx, d.url, '🦆');
+}));
+def('Media', 'wallpaper', 'Get a random wallpaper', 'wallpaper', ctx =>
+  sendImageUrl(ctx, `https://picsum.photos/1080/1920?random=${Date.now()}`, 'Wallpaper'));
+def('Media', 'avatar', 'Generate an avatar from a name', 'avatar <name>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'avatar <name>');
+  return sendImageUrl(ctx, `https://robohash.org/${encodeURIComponent(ctx.argText)}.png?size=512x512`, ctx.argText);
+});
+def('Media', 'animequote', 'Get a random anime quote', 'animequote', ctx => api(ctx, 'an anime quote', async () => {
+  const d = await fetchJson('https://animechan.xyz/api/random');
+  return reply(ctx, `"${d.quote}"\n— ${d.character} (${d.anime})`);
+}));
+
+// ---------- Fun & Games ----------
+const JOKES = [
+  'Why did the scarecrow win an award? Because he was outstanding in his field.',
+  'I told my computer I needed a break, and now it will not stop sending me KitKat ads.',
+  'Why do programmers prefer dark mode? Because light attracts bugs.',
+  'What do you call a fish without eyes? A fsh.',
+  'Why did the math book look sad? It had too many problems.',
+  'I used to play piano by ear, but now I use my hands.',
+  'What did the ocean say to the beach? Nothing, it just waved.',
+  'Why did the bicycle fall over? It was two-tired.',
+  'What do you call cheese that is not yours? Nacho cheese.',
+  'How does a penguin build its house? Igloos it together.',
+  'Why did the coffee file a police report? It got mugged.',
+  'What did one wall say to the other? I will meet you at the corner.',
+];
+const QUOTES = [
+  '"The best time to plant a tree was 20 years ago. The second best time is now."',
+  '"Whether you think you can or you think you cannot, you are right." — Henry Ford',
+  '"It always seems impossible until it is done." — Nelson Mandela',
+  '"Do not watch the clock; do what it does. Keep going." — Sam Levenson',
+  '"Success is not final, failure is not fatal: it is the courage to continue that counts." — Winston Churchill',
+  '"The only way to do great work is to love what you do." — Steve Jobs',
+  '"In the middle of difficulty lies opportunity." — Albert Einstein',
+  '"What you get by achieving your goals is not as important as what you become by achieving your goals." — Zig Ziglar',
+  '"Believe you can and you are halfway there." — Theodore Roosevelt',
+  '"It does not matter how slowly you go as long as you do not stop." — Confucius',
+];
+const FACTS = [
+  'Honey never spoils. Archaeologists found 3,000-year-old honey in Egyptian tombs, still edible.',
+  'Octopuses have three hearts and blue blood.',
+  'Bananas are berries, but strawberries are not.',
+  'The Eiffel Tower grows about 15 cm taller in summer due to heat expansion.',
+  'Sea otters hold hands while sleeping so they do not drift apart.',
+  'A day on Venus is longer than a year on Venus.',
+  'Wombat poop is cube-shaped.',
+  'There are more possible chess games than atoms in the observable universe.',
+  'Scotland has 421 words for snow.',
+  'The first oranges were green, not orange.',
+  'Mantis shrimp can punch with the force of a bullet.',
+  'Your nose can remember 50,000 different scents.',
+];
+const TRUTHS = [
+  'What is the most embarrassing thing you have ever done?',
+  'What is a secret you have never told anyone?',
+  'Who was your first crush?',
+  'What is the worst lie you have ever told?',
+  'What is your biggest fear?',
+  'Have you ever pretended to be sick to skip work or school?',
+  'What is the strangest dream you remember?',
+  'What is one thing you would change about yourself?',
+  'Who do you text the most?',
+  'What is the most childish thing you still do?',
+];
+const DARES = [
+  'Send a voice note singing your favourite song.',
+  'Change your profile picture to a funny face for 1 hour.',
+  'Text your best friend "I know what you did" and screenshot the reply.',
+  'Do 20 push-ups right now.',
+  'Speak in an accent for the next 5 messages.',
+  'Send the 5th photo in your gallery to this chat.',
+  'Write a poem about the person above you.',
+  'Call a friend and wish them happy birthday, whatever the date.',
+  'Balance a spoon on your nose and send proof.',
+  'Type the alphabet backwards without mistakes.',
+];
+const TRIVIA = [
+  ['What is the capital of Tanzania?', 'dodoma'], ['How many continents are there?', '7'],
+  ['What planet is known as the Red Planet?', 'mars'], ['What is the largest ocean on Earth?', 'pacific'],
+  ['Who painted the Mona Lisa?', 'leonardo da vinci'], ['What is the chemical symbol for gold?', 'au'],
+  ['How many minutes are in a full week?', '10080'], ['What is the tallest mountain on Earth?', 'everest'],
+  ['Which animal is known as the king of the jungle?', 'lion'], ['What gas do plants absorb?', 'carbon dioxide'],
+  ['In which year did humans first land on the Moon?', '1969'], ['What is the smallest prime number?', '2'],
+];
+const RIDDLES = [
+  ['I speak without a mouth and hear without ears. What am I?', 'echo'],
+  ['The more of me you take, the more you leave behind. What am I?', 'footsteps'],
+  ['What has keys but cannot open a lock?', 'piano'],
+  ['What runs but never walks, has a mouth but never talks?', 'river'],
+  ['What has a head and a tail but no body?', 'coin'],
+  ['What gets wetter the more it dries?', 'towel'],
+  ['What can you catch but never throw?', 'cold'],
+  ['What has many teeth but cannot bite?', 'comb'],
+];
+const WYR = [
+  'Would you rather fly or be invisible?', 'Would you rather live without music or without movies?',
+  'Would you rather always be 10 minutes late or 20 minutes early?',
+  'Would you rather have unlimited money or unlimited time?',
+  'Would you rather speak every language or play every instrument?',
+  'Would you rather live in the mountains or by the beach?',
+];
+const NHIE = [
+  'Never have I ever fallen asleep in class.', 'Never have I ever eaten a whole pizza alone.',
+  'Never have I ever sung in the shower.', 'Never have I ever broken a bone.',
+  'Never have I ever stayed awake for 24 hours.', 'Never have I ever forgotten my own birthday plans.',
+];
+const COMPLIMENTS = [
+  'You have a great sense of humour.', 'Your smile can fix a bad day.', 'You are smarter than you think.',
+  'People are lucky to know you.', 'You make hard things look easy.', 'Your energy is contagious, in a good way.',
+];
+const MOTIVATION = [
+  'Small steps every day beat big steps once a year. Keep going.',
+  'You do not have to be perfect. You just have to start.',
+  'Discipline is choosing what you want most over what you want now.',
+  'Your future self is watching you right now through memories. Make them proud.',
+  'Hard days build strong people. This is training, not punishment.',
+];
+const gameKey = ctx => `${ctx.jid}:${ctx.sender}`;
+def('Fun & Games', 'dice', 'Roll a dice (or many: dice 3)', 'dice [count]', ctx => {
+  const n = clamp(parseInt(ctx.args[0], 10) || 1, 1, 10);
+  const rolls = Array.from({ length: n }, () => randInt(1, 6));
+  return reply(ctx, `🎲 ${rolls.join(' + ')}${n > 1 ? ` = ${rolls.reduce((a, b) => a + b, 0)}` : ''}`);
+}, ['roll']);
+def('Fun & Games', 'coin', 'Flip a coin', 'coin', ctx => reply(ctx, `🪙 ${pick(['Heads', 'Tails'])}`), ['coinflip', 'flip']);
+def('Fun & Games', 'rps', 'Rock, paper, scissors vs the bot', 'rps rock|paper|scissors', ctx => {
+  const mine = (ctx.args[0] || '').toLowerCase();
+  const options = ['rock', 'paper', 'scissors'];
+  if (!options.includes(mine)) return usage(ctx, 'rps rock|paper|scissors');
+  const bot = pick(options);
+  const beats = { rock: 'scissors', paper: 'rock', scissors: 'paper' };
+  const result = mine === bot ? 'Draw!' : beats[mine] === bot ? 'You win! 🎉' : 'Bot wins!';
+  return reply(ctx, `You: ${mine}\n${botName(ctx)}: ${bot}\n${result}`);
+});
+def('Fun & Games', 'trivia', 'Answer a trivia question', 'trivia', ctx => {
+  const [q, a] = pick(TRIVIA);
+  state.games.set(gameKey(ctx), { kind: 'trivia', answer: a });
+  return reply(ctx, `🧠 ${q}\nReply with ${prefixOf(ctx)}answer <your answer>`);
+});
+def('Fun & Games', 'riddle', 'Solve a riddle', 'riddle', ctx => {
+  const [q, a] = pick(RIDDLES);
+  state.games.set(gameKey(ctx), { kind: 'riddle', answer: a });
+  return reply(ctx, `🤔 ${q}\nReply with ${prefixOf(ctx)}answer <your answer>`);
+});
+def('Fun & Games', 'mathquiz', 'Quick maths quiz', 'mathquiz', ctx => {
+  const a = randInt(2, 50); const b = randInt(2, 50); const op = pick(['+', '-', 'x']);
+  const answer = op === '+' ? a + b : op === '-' ? a - b : a * b;
+  state.games.set(gameKey(ctx), { kind: 'mathquiz', answer: String(answer) });
+  return reply(ctx, `🧮 What is ${a} ${op} ${b}?\nReply with ${prefixOf(ctx)}answer <number>`);
+});
+def('Fun & Games', 'answer', 'Answer the current trivia/riddle/math quiz', 'answer <your answer>', ctx => {
+  const game = state.games.get(gameKey(ctx));
+  if (!game?.answer) return fail(ctx, `No question waiting. Start one with ${prefixOf(ctx)}trivia, ${prefixOf(ctx)}riddle or ${prefixOf(ctx)}mathquiz`);
+  if (!ctx.argText) return usage(ctx, 'answer <your answer>');
+  const given = ctx.argText.toLowerCase().trim();
+  const correct = given === game.answer || game.answer.includes(given) && given.length >= 3;
+  if (correct) state.games.delete(gameKey(ctx));
+  return reply(ctx, correct ? '✅ Correct! Well done.' : '❌ Not quite. Try again.');
+});
+def('Fun & Games', 'truth', 'Truth or dare: truth question', 'truth', ctx => reply(ctx, `🤫 Truth: ${pick(TRUTHS)}`));
+def('Fun & Games', 'dare', 'Truth or dare: dare challenge', 'dare', ctx => reply(ctx, `🔥 Dare: ${pick(DARES)}`));
+def('Fun & Games', 'joke', 'Get a random joke', 'joke', ctx => reply(ctx, `😂 ${pick(JOKES)}`));
+def('Fun & Games', 'quote', 'Get an inspiring quote', 'quote', ctx => reply(ctx, pick(QUOTES)));
+def('Fun & Games', 'fact', 'Get a random fact', 'fact', ctx => reply(ctx, `💡 ${pick(FACTS)}`));
+def('Fun & Games', '8ball', 'Magic 8-ball answers your question', '8ball <question>', ctx => {
+  if (!ctx.argText) return usage(ctx, '8ball <question>');
+  const answers = ['Yes, definitely.', 'Most likely.', 'Signs point to yes.', 'Ask again later.', 'Cannot predict now.', 'Do not count on it.', 'My reply is no.', 'Outlook not so good.', 'It is certain.', 'Very doubtful.'];
+  return reply(ctx, `🎱 ${answers[hashCode(ctx.argText.toLowerCase()) % answers.length]}`);
+});
+function rateCommand(name, label, emoji) {
+  def('Fun & Games', name, `Rate ${label} out of 100`, `${name} [name]`, ctx => {
+    const who = ctx.argText || `@${userPart(ctx.sender)}`;
+    const score = hashCode(`${name}:${who.toLowerCase()}`) % 101;
+    const mentions = ctx.argText ? [] : [ctx.sender];
+    return reply(ctx, `${emoji} ${who} — ${label}: ${score}/100`, { mentions });
+  });
+}
+rateCommand('rate', 'rating', '⭐');
+rateCommand('iq', 'IQ score (just for fun)', '🧠');
+rateCommand('cool', 'coolness', '😎');
+rateCommand('cute', 'cuteness', '🥰');
+rateCommand('smart', 'smartness', '📚');
+rateCommand('funny', 'funniness', '🤣');
+def('Fun & Games', 'ship', 'Love compatibility between two names', 'ship <name1> <name2>', ctx => {
+  if (ctx.args.length < 2) return usage(ctx, 'ship <name1> <name2>');
+  const [a, b] = ctx.args;
+  const score = hashCode(`${a.toLowerCase()}+${b.toLowerCase()}`) % 101;
+  const bar = '❤️'.repeat(Math.round(score / 20)) || '💔';
+  return reply(ctx, `💘 ${a} + ${b}\nCompatibility: ${score}% ${bar}`);
+}, ['love', 'compatibility']);
+def('Fun & Games', 'pick', 'Pick one option at random', 'pick a, b, c', ctx => {
+  const options = (ctx.argText || '').split(/[,\n]/).map(s => s.trim()).filter(Boolean);
+  if (options.length < 2) return usage(ctx, 'pick option1, option2, option3');
+  return reply(ctx, `🎯 I pick: ${pick(options)}`);
+}, ['choose']);
+def('Fun & Games', 'randomnumber', 'Random number in a range', 'randomnumber [min] [max]', ctx => {
+  let [min, max] = ctx.args.map(Number);
+  if (!Number.isFinite(min)) { min = 1; max = 100; }
+  if (!Number.isFinite(max)) { max = min; min = 1; }
+  if (min > max) [min, max] = [max, min];
+  return reply(ctx, `🔢 ${randInt(Math.ceil(min), Math.floor(max))}`);
+}, ['random']);
+def('Fun & Games', 'slots', 'Play the slot machine', 'slots', ctx => {
+  const icons = ['🍒', '🍋', '🍇', '⭐', '💎', '7️⃣'];
+  const roll = [pick(icons), pick(icons), pick(icons)];
+  const win = roll[0] === roll[1] && roll[1] === roll[2] ? '🎉 JACKPOT!' : new Set(roll).size === 2 ? '✨ Two of a kind!' : 'No win. Try again!';
+  return reply(ctx, `🎰 ${roll.join(' | ')}\n${win}`);
+});
+def('Fun & Games', 'guess', 'Guess the number game (1-100)', 'guess [number]', ctx => {
+  const key = `${gameKey(ctx)}:guess`;
+  let game = state.games.get(key);
+  const n = parseInt(ctx.args[0], 10);
+  if (!game || !Number.isFinite(n)) {
+    game = { target: randInt(1, 100), tries: 0 };
+    state.games.set(key, game);
+    return reply(ctx, `🔢 I picked a number between 1 and 100. Guess with ${prefixOf(ctx)}guess <number>`);
+  }
+  game.tries += 1;
+  if (n === game.target) { state.games.delete(key); return reply(ctx, `🎉 Correct! It was ${n}. Tries: ${game.tries}`); }
+  return reply(ctx, n < game.target ? '⬆️ Higher.' : '⬇️ Lower.');
+});
+def('Fun & Games', 'hangman', 'Hangman word game', 'hangman [letter]', ctx => {
+  const key = `${gameKey(ctx)}:hangman`;
+  let game = state.games.get(key);
+  const letter = (ctx.args[0] || '').toLowerCase();
+  if (!game || !/^[a-z]$/.test(letter)) {
+    const word = pick(['whatsapp', 'tanzania', 'football', 'computer', 'elephant', 'mountain', 'internet', 'chocolate', 'butterfly', 'adventure']);
+    game = { word, guessed: new Set(), wrong: 0 };
+    state.games.set(key, game);
+    return reply(ctx, `🎮 Hangman started: ${word.split('').map(() => '_').join(' ')}\nGuess a letter: ${prefixOf(ctx)}hangman a`);
+  }
+  if (game.guessed.has(letter)) return reply(ctx, `You already tried "${letter}".`);
+  game.guessed.add(letter);
+  if (!game.word.includes(letter)) game.wrong += 1;
+  const shown = game.word.split('').map(c => (game.guessed.has(c) ? c : '_')).join(' ');
+  if (!shown.includes('_')) { state.games.delete(key); return reply(ctx, `🎉 You win! The word was ${game.word}.`); }
+  if (game.wrong >= 6) { state.games.delete(key); return reply(ctx, `💀 Game over. The word was ${game.word}.`); }
+  return reply(ctx, `${shown}\nWrong guesses: ${game.wrong}/6`);
+});
+def('Fun & Games', 'tictactoe', 'Tic-tac-toe vs the bot (positions 1-9)', 'tictactoe [1-9]', ctx => {
+  const key = `${gameKey(ctx)}:ttt`;
+  let board = state.games.get(key);
+  const draw = b => [0, 3, 6].map(i => b.slice(i, i + 3).map(c => c || '·').join(' | ')).join('\n');
+  const winner = b => {
+    for (const [a, c, d] of [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]]) {
+      if (b[a] && b[a] === b[c] && b[a] === b[d]) return b[a];
+    }
+    return b.every(Boolean) ? 'draw' : null;
+  };
+  const pos = parseInt(ctx.args[0], 10) - 1;
+  if (!board || !(pos >= 0 && pos <= 8)) {
+    board = Array(9).fill('');
+    state.games.set(key, board);
+    return reply(ctx, `❌⭕ Tic-tac-toe! You are X.\n${draw(board)}\nPlay: ${prefixOf(ctx)}tictactoe <1-9>`);
+  }
+  if (board[pos]) return reply(ctx, `That spot is taken.\n${draw(board)}`);
+  board[pos] = 'X';
+  let w = winner(board);
+  if (!w) {
+    const free = board.map((c, i) => (c ? null : i)).filter(i => i !== null);
+    board[pick(free)] = 'O';
+    w = winner(board);
+  }
+  if (w) state.games.delete(key);
+  return reply(ctx, `${draw(board)}${w === 'X' ? '\n🎉 You win!' : w === 'O' ? '\n🤖 Bot wins!' : w === 'draw' ? '\n🤝 Draw!' : ''}`);
+}, ['ttt']);
+def('Fun & Games', 'wouldyourather', 'Would-you-rather question', 'wouldyourather', ctx => reply(ctx, `🤔 ${pick(WYR)}`), ['wyr']);
+def('Fun & Games', 'neverhaveiever', 'Never-have-I-ever prompt', 'neverhaveiever', ctx => reply(ctx, `🙊 ${pick(NHIE)}`), ['nhie']);
+def('Fun & Games', 'compliment', 'Get a compliment', 'compliment', ctx => reply(ctx, `💐 ${pick(COMPLIMENTS)}`));
+def('Fun & Games', 'motivation', 'Get a motivation boost', 'motivation', ctx => reply(ctx, `🔥 ${pick(MOTIVATION)}`));
+def('Fun & Games', 'fortune', 'Your fortune for today (for fun)', 'fortune', ctx => {
+  const fortunes = ['A pleasant surprise is coming your way.', 'Today is a good day to start something new.', 'Money luck is on your side this week.', 'An old friend will bring good news.', 'Take the chance you have been thinking about.', 'Rest today; tomorrow needs your energy.'];
+  const today = new Date().toDateString();
+  return reply(ctx, `🔮 ${fortunes[hashCode(`${ctx.sender}:${today}`) % fortunes.length]}`);
+});
+def('Fun & Games', 'luck', 'Your luck percentage today', 'luck', ctx => {
+  const score = hashCode(`luck:${ctx.sender}:${new Date().toDateString()}`) % 101;
+  return reply(ctx, `🍀 Your luck today: ${score}%`);
+});
+def('Fun & Games', 'horoscope', 'Daily horoscope (for fun)', 'horoscope <sign>', ctx => {
+  const signs = ['aries','taurus','gemini','cancer','leo','virgo','libra','scorpio','sagittarius','capricorn','aquarius','pisces'];
+  const sign = (ctx.args[0] || '').toLowerCase();
+  if (!signs.includes(sign)) return usage(ctx, `horoscope <${signs.join('|')}>`);
+  const moods = ['Energy is high — use it on your biggest goal.', 'A calm day. Money matters need care.', 'Love and friendship shine today.', 'Focus at work; a reward is close.', 'Avoid arguments; listen first.', 'Creativity flows — start that idea.'];
+  const text = moods[hashCode(`${sign}:${new Date().toDateString()}`) % moods.length];
+  return reply(ctx, `♈ ${sign[0].toUpperCase() + sign.slice(1)} today: ${text}\n(For fun only.)`);
+});
+def('Fun & Games', 'character', 'What character are you?', 'character [name]', ctx => {
+  const who = ctx.argText || `@${userPart(ctx.sender)}`;
+  const chars = ['The Hero 🦸', 'The Wizard 🧙', 'The Explorer 🧭', 'The Genius 🧠', 'The Comedian 😂', 'The Leader 👑', 'The Artist 🎨', 'The Warrior ⚔️'];
+  return reply(ctx, `${who} is: ${chars[hashCode(`char:${who.toLowerCase()}`) % chars.length]}`, { mentions: ctx.argText ? [] : [ctx.sender] });
+});
+def('Fun & Games', 'superpower', 'Get a random superpower', 'superpower', ctx => {
+  const powers = ['Invisibility', 'Teleportation', 'Reading minds', 'Super speed', 'Flying', 'Time travel', 'Super strength', 'Talking to animals', 'Controlling weather', 'Healing touch'];
+  return reply(ctx, `🦸 Your superpower: ${pick(powers)}`);
+});
+def('Fun & Games', 'namegen', 'Generate a cool username', 'namegen [word]', ctx => {
+  const base = (ctx.argText || pick(['shadow', 'storm', 'pixel', 'nova', 'wolf', 'star', 'king', 'queen'])).replace(/\s+/g, '');
+  const suffix = pick(['x', 'pro', 'tz', '254', '99', 'official', 'thegreat', '254tz']);
+  return reply(ctx, `🏷️ ${base}${suffix}${randInt(10, 999)}`);
+});
+def('Fun & Games', 'emoji', 'Random emoji', 'emoji', ctx => reply(ctx, pick(['😀','😂','😍','🤔','🔥','🎉','🚀','💎','🦁','🌍','⚽','🎵','🍕','🚗','📱','💡'])));
+
+// ---------- Tools ----------
+// Safe calculator: recursive-descent parser, never eval.
+function calcExpr(input) {
+  const tokens = String(input).toLowerCase().replace(/,/g, '').match(/\d+\.?\d*|\.\d+|[a-z]+|[+\-*/%^()]/g);
+  if (!tokens || tokens.join('') !== String(input).toLowerCase().replace(/[\s,]/g, '')) throw new Error('bad expression');
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const funcs = { sqrt: Math.sqrt, abs: Math.abs, sin: x => Math.sin(x * Math.PI / 180), cos: x => Math.cos(x * Math.PI / 180), tan: x => Math.tan(x * Math.PI / 180), log: Math.log10, ln: Math.log, round: Math.round, floor: Math.floor, ceil: Math.ceil };
+  function parseExpr() { let v = parseTerm(); while (peek() === '+' || peek() === '-') { const op = tokens[pos++]; const r = parseTerm(); v = op === '+' ? v + r : v - r; } return v; }
+  function parseTerm() { let v = parsePower(); while (peek() === '*' || peek() === '/' || peek() === '%') { const op = tokens[pos++]; const r = parsePower(); v = op === '*' ? v * r : op === '/' ? v / r : v % r; } return v; }
+  function parsePower() { const v = parseUnary(); if (peek() === '^') { pos++; return v ** parsePower(); } return v; }
+  function parseUnary() { if (peek() === '-') { pos++; return -parseUnary(); } if (peek() === '+') { pos++; return parseUnary(); } return parseAtom(); }
+  function parseAtom() {
+    const t = tokens[pos++];
+    if (t === '(') { const v = parseExpr(); if (tokens[pos++] !== ')') throw new Error('missing )'); return v; }
+    if (t === 'pi') return Math.PI;
+    if (t === 'e') return Math.E;
+    if (funcs[t]) { if (tokens[pos++] !== '(') throw new Error('missing ('); const v = parseExpr(); if (tokens[pos++] !== ')') throw new Error('missing )'); return funcs[t](v); }
+    const n = Number(t);
+    if (!Number.isFinite(n)) throw new Error('bad number');
+    return n;
+  }
+  const value = parseExpr();
+  if (pos !== tokens.length || !Number.isFinite(value)) throw new Error('bad expression');
+  return value;
+}
+def('Tools', 'calc', 'Calculate an expression safely', 'calc 12*(3+4)^2', ctx => {
+  if (!ctx.argText) return usage(ctx, 'calc <expression>  e.g. calc 2500*4+500');
+  try { return reply(ctx, `🧮 ${ctx.argText} = ${fmtNum(calcExpr(ctx.argText))}`); }
+  catch { return fail(ctx, 'I could not calculate that. Example: calc 12*(3+4)'); }
+}, ['calculate']);
+def('Tools', 'time', 'Current time', 'time', ctx => reply(ctx, `🕐 ${dateIn(setting(ctx, 'timezone'))} (${setting(ctx, 'timezone')})`));
+def('Tools', 'date', 'Current date', 'date', ctx => reply(ctx, `📅 ${new Intl.DateTimeFormat('en-GB', { timeZone: setting(ctx, 'timezone'), weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(new Date())}`));
+def('Tools', 'datetime', 'Current date and time', 'datetime', ctx => reply(ctx, `🕐 ${dateIn(setting(ctx, 'timezone'))}`));
+async function geocode(place) {
+  const d = await fetchJson(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(place)}&count=1&language=en&format=json`);
+  if (!d.results?.length) throw new Error('not found');
+  return d.results[0];
+}
+const WEATHER_CODES = { 0: 'Clear sky', 1: 'Mainly clear', 2: 'Partly cloudy', 3: 'Overcast', 45: 'Fog', 48: 'Fog', 51: 'Light drizzle', 53: 'Drizzle', 55: 'Drizzle', 61: 'Light rain', 63: 'Rain', 65: 'Heavy rain', 71: 'Light snow', 73: 'Snow', 75: 'Heavy snow', 80: 'Rain showers', 81: 'Rain showers', 82: 'Violent rain showers', 95: 'Thunderstorm', 96: 'Thunderstorm with hail', 99: 'Thunderstorm with hail' };
+def('Tools', 'weather', 'Current weather for a place', 'weather <city>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'weather <city>');
+  return api(ctx, 'the weather', async () => {
+    const place = await geocode(ctx.argText);
+    const d = await fetchJson(`https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&timezone=auto`);
+    const c = d.current;
+    return reply(ctx, box(`Weather · ${place.name}`, [
+      `${WEATHER_CODES[c.weather_code] || '—'}`, `Temperature: ${c.temperature_2m}°C`,
+      `Humidity: ${c.relative_humidity_2m}%`, `Wind: ${c.wind_speed_10m} km/h`,
+    ]));
+  });
+});
+def('Tools', 'forecast', '5-day weather forecast', 'forecast <city>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'forecast <city>');
+  return api(ctx, 'the forecast', async () => {
+    const place = await geocode(ctx.argText);
+    const d = await fetchJson(`https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=5&timezone=auto`);
+    const lines = d.daily.time.map((day, i) => `${day}: ${WEATHER_CODES[d.daily.weather_code[i]] || '—'}, ${d.daily.temperature_2m_min[i]}–${d.daily.temperature_2m_max[i]}°C`);
+    return reply(ctx, box(`Forecast · ${place.name}`, lines));
+  });
+});
+def('Tools', 'translate', 'Translate text (MyMemory)', 'translate <lang> <text>', ctx => {
+  const [lang, ...rest] = ctx.args;
+  if (!lang || !rest.length) return usage(ctx, 'translate sw Hello, how are you?');
+  const text = rest.join(' ');
+  const pair = lang.includes('|') ? lang : `en|${lang.toLowerCase()}`;
+  return api(ctx, 'the translation', async () => {
+    const d = await fetchJson(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(pair)}`);
+    const out = d.responseData?.translatedText;
+    if (!out) throw new Error('no translation');
+    return reply(ctx, `🌐 ${out}`);
+  });
+}, ['tr']);
+def('Tools', 'qr', 'Generate a QR code image', 'qr <text or link>', async ctx => {
+  if (!ctx.argText) return usage(ctx, 'qr <text or link>');
+  try {
+    const QRCode = (await import('qrcode')).default;
+    const buf = await QRCode.toBuffer(ctx.argText, { width: 512, margin: 2 });
+    return send(ctx, { image: buf, caption: ctx.argText.slice(0, 200) });
+  } catch { return fail(ctx, 'QR generation is unavailable (qrcode package not installed).'); }
+}, ['qrcode']);
+def('Tools', 'shorten', 'Shorten a link', 'shorten <url>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'shorten <url>');
+  let url;
+  try { url = new URL(ctx.argText.startsWith('http') ? ctx.argText : `https://${ctx.argText}`); } catch { return fail(ctx, 'That is not a valid link.'); }
+  return api(ctx, 'a short link', async () => {
+    const short = await fetchText(`https://is.gd/create.php?format=simple&url=${encodeURIComponent(url.href)}`);
+    return reply(ctx, `🔗 ${short.trim()}`);
+  });
+});
+def('Tools', 'uuid', 'Generate UUIDs', 'uuid [count]', ctx => {
+  const n = clamp(parseInt(ctx.args[0], 10) || 1, 1, 10);
+  return reply(ctx, Array.from({ length: n }, () => crypto.randomUUID()).join('\n'));
+});
+def('Tools', 'password', 'Generate a strong password', 'password [length]', ctx => {
+  const len = clamp(parseInt(ctx.args[0], 10) || 16, 4, 64);
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$%*?';
+  const bytes = crypto.randomBytes(len);
+  return reply(ctx, `🔐 ${[...bytes].map(b => chars[b % chars.length]).join('')}`);
+}, ['passgen']);
+def('Tools', 'randomstring', 'Generate a random string', 'randomstring [length]', ctx => {
+  const len = clamp(parseInt(ctx.args[0], 10) || 12, 1, 64);
+  return reply(ctx, crypto.randomBytes(Math.ceil(len * 0.75)).toString('base64url').slice(0, len));
+});
+def('Tools', 'otp', 'Generate a 6-digit code', 'otp', ctx => reply(ctx, `🔢 ${String(crypto.randomInt(0, 1000000)).padStart(6, '0')}`));
+def('Tools', 'pingen', 'Generate a 4-digit PIN', 'pingen', ctx => reply(ctx, `🔢 ${String(crypto.randomInt(0, 10000)).padStart(4, '0')}`));
+function textTool(name, description, usageText, fn, aliases = []) {
+  def('Tools', name, description, usageText, ctx => {
+    if (!ctx.argText) return usage(ctx, usageText);
+    try { return reply(ctx, String(fn(ctx.argText))); }
+    catch { return fail(ctx, `Could not process that. Usage: ${prefixOf(ctx)}${usageText}`); }
+  }, aliases);
+}
+textTool('base64', 'Encode text to Base64', 'base64 <text>', t => Buffer.from(t, 'utf8').toString('base64'));
+textTool('unbase64', 'Decode Base64 text', 'unbase64 <text>', t => Buffer.from(t, 'base64').toString('utf8'), ['base64decode']);
+textTool('hex', 'Encode text to hex', 'hex <text>', t => Buffer.from(t, 'utf8').toString('hex'));
+textTool('unhex', 'Decode hex text', 'unhex <text>', t => Buffer.from(t.replace(/\s/g, ''), 'hex').toString('utf8'));
+textTool('binary', 'Encode text to binary', 'binary <text>', t => [...Buffer.from(t, 'utf8')].map(b => b.toString(2).padStart(8, '0')).join(' '));
+textTool('unbinary', 'Decode binary text', 'unbinary <bits>', t => Buffer.from(t.trim().split(/\s+/).map(b => parseInt(b, 2))).toString('utf8'));
+textTool('reverse', 'Reverse text', 'reverse <text>', t => [...t].reverse().join(''));
+textTool('uppercase', 'Make text UPPERCASE', 'uppercase <text>', t => t.toUpperCase(), ['upper']);
+textTool('lowercase', 'Make text lowercase', 'lowercase <text>', t => t.toLowerCase(), ['lower']);
+textTool('capitalize', 'Capitalize first letter', 'capitalize <text>', t => t.charAt(0).toUpperCase() + t.slice(1));
+textTool('titlecase', 'Capitalize Every Word', 'titlecase <text>', t => t.toLowerCase().replace(/\b\w/g, c => c.toUpperCase()));
+textTool('camelcase', 'Convert to camelCase', 'camelcase <text>', t => t.toLowerCase().replace(/[^a-z0-9]+(.)/g, (_, c) => c.toUpperCase()).replace(/[^a-z0-9]/g, ''));
+textTool('snakecase', 'Convert to snake_case', 'snakecase <text>', t => t.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_'));
+textTool('kebabcase', 'Convert to kebab-case', 'kebabcase <text>', t => t.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'));
+textTool('wordcount', 'Count words and characters', 'wordcount <text>', t => `Words: ${t.trim().split(/\s+/).filter(Boolean).length}\nCharacters: ${t.length}`);
+textTool('charcount', 'Count characters', 'charcount <text>', t => `Characters: ${t.length} (without spaces: ${t.replace(/\s/g, '').length})`);
+textTool('removespaces', 'Remove all spaces', 'removespaces <text>', t => t.replace(/\s+/g, ''));
+textTool('urlencode', 'URL-encode text', 'urlencode <text>', t => encodeURIComponent(t));
+textTool('urldecode', 'URL-decode text', 'urldecode <text>', t => decodeURIComponent(t));
+for (const algo of ['md5', 'sha1', 'sha256', 'sha512']) {
+  textTool(algo, `${algo.toUpperCase()} hash of text`, `${algo} <text>`, t => crypto.createHash(algo).update(t).digest('hex'));
+}
+def('Tools', 'repeat', 'Repeat text', 'repeat <times> <text>', ctx => {
+  const n = clamp(parseInt(ctx.args[0], 10) || 0, 1, 20);
+  const text = ctx.args.slice(1).join(' ');
+  if (!text) return usage(ctx, 'repeat <times> <text>');
+  return reply(ctx, Array(n).fill(text).join('\n').slice(0, 4000));
+});
+def('Tools', 'urlinfo', 'Show parts of a link', 'urlinfo <url>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'urlinfo <url>');
+  try {
+    const u = new URL(ctx.argText.startsWith('http') ? ctx.argText : `https://${ctx.argText}`);
+    return reply(ctx, box('Link Info', [`Host: ${u.hostname}`, `Protocol: ${u.protocol}`, `Path: ${u.pathname}`, ...(u.search ? [`Query: ${u.search}`] : [])]));
+  } catch { return fail(ctx, 'That is not a valid link.'); }
+});
+def('Tools', 'emailcheck', 'Check an email address format', 'emailcheck <email>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'emailcheck <email>');
+  const ok = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(ctx.argText.trim());
+  return reply(ctx, ok ? `✅ ${ctx.argText.trim()} looks like a valid email.` : '❌ That email format is not valid.');
+});
+def('Tools', 'phonecheck', 'Check a phone number and get its WhatsApp link', 'phonecheck <number>', ctx => {
+  const num = (ctx.argText || '').replace(/\D/g, '');
+  if (num.length < 7 || num.length > 15) return fail(ctx, 'Enter a full number with country code, e.g. 2557xxxxxxxx');
+  return reply(ctx, `✅ +${num}\nWhatsApp: https://wa.me/${num}`);
+}, ['walink']);
+def('Tools', 'age', 'Calculate age from date of birth', 'age YYYY-MM-DD', ctx => {
+  const dob = new Date(ctx.argText || '');
+  if (Number.isNaN(dob.getTime()) || dob > new Date()) return usage(ctx, 'age YYYY-MM-DD');
+  const now = new Date();
+  let years = now.getFullYear() - dob.getFullYear();
+  if (now < new Date(now.getFullYear(), dob.getMonth(), dob.getDate())) years -= 1;
+  const days = Math.floor((now - dob) / 86400000);
+  return reply(ctx, `🎂 Age: ${years} years (${days.toLocaleString('en-US')} days)`);
+});
+def('Tools', 'bmi', 'Calculate body mass index', 'bmi <weight kg> <height cm>', ctx => {
+  const [w, h] = ctx.args.map(Number);
+  if (!w || !h) return usage(ctx, 'bmi <weight kg> <height cm>  e.g. bmi 70 175');
+  const bmi = w / ((h / 100) ** 2);
+  const label = bmi < 18.5 ? 'Underweight' : bmi < 25 ? 'Healthy' : bmi < 30 ? 'Overweight' : 'Obese';
+  return reply(ctx, `⚖️ BMI: ${bmi.toFixed(1)} (${label})`);
+});
+def('Tools', 'daysuntil', 'Days until a date', 'daysuntil YYYY-MM-DD', ctx => {
+  const target = new Date(ctx.argText || '');
+  if (Number.isNaN(target.getTime())) return usage(ctx, 'daysuntil YYYY-MM-DD');
+  const days = Math.ceil((target - new Date()) / 86400000);
+  return reply(ctx, days >= 0 ? `📅 ${days} day(s) to go.` : `📅 That date was ${Math.abs(days)} day(s) ago.`);
+});
+def('Tools', 'timer', 'Set a timer (max 60 minutes)', 'timer <minutes> [label]', ctx => {
+  const mins = Number(ctx.args[0]);
+  if (!Number.isFinite(mins) || mins <= 0 || mins > 60) return usage(ctx, 'timer <minutes> [label]  (max 60)');
+  const label = ctx.args.slice(1).join(' ') || 'Timer';
+  setTimeout(() => { reply(ctx, `⏰ ${label}: time is up!`).catch(() => {}); }, mins * 60000);
+  return reply(ctx, `⏱️ ${label} set for ${mins} minute(s).`);
+}, ['remind']);
+def('Tools', 'stopwatch', 'Start/stop a stopwatch', 'stopwatch start|stop', ctx => {
+  const key = gameKey(ctx);
+  const action = (ctx.args[0] || '').toLowerCase();
+  if (action === 'start') { state.stopwatch.set(key, Date.now()); return reply(ctx, '⏱️ Stopwatch started.'); }
+  if (action === 'stop') {
+    const started = state.stopwatch.get(key);
+    if (!started) return fail(ctx, `Stopwatch is not running. Start it with ${prefixOf(ctx)}stopwatch start`);
+    state.stopwatch.delete(key);
+    return reply(ctx, `⏱️ Elapsed: ${((Date.now() - started) / 1000).toFixed(2)} seconds`);
+  }
+  return usage(ctx, 'stopwatch start|stop');
+});
+
+// ---------- Search & Info (live APIs, no keys) ----------
+def('Search & Info', 'wiki', 'Look up a topic on Wikipedia', 'wiki <topic>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'wiki <topic>');
+  return api(ctx, 'Wikipedia', async () => {
+    const d = await fetchJson(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(ctx.argText.replace(/\s+/g, '_'))}`);
+    return reply(ctx, `📚 ${d.title}\n\n${(d.extract || '').slice(0, 1200)}\n\n${d.content_urls?.desktop?.page || ''}`);
+  });
+}, ['wikipedia']);
+def('Search & Info', 'define', 'Dictionary definition of a word', 'define <word>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'define <word>');
+  return api(ctx, 'the dictionary', async () => {
+    const d = await fetchJson(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(ctx.args[0])}`);
+    const meaning = d[0]?.meanings?.[0];
+    const defn = meaning?.definitions?.[0]?.definition;
+    if (!defn) throw new Error('not found');
+    return reply(ctx, `📖 ${d[0].word} (${meaning.partOfSpeech})\n${defn}`);
+  });
+}, ['dictionary']);
+def('Search & Info', 'country', 'Info about a country', 'country <name>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'country <name>');
+  return api(ctx, 'country info', async () => {
+    const d = await fetchJson(`https://restcountries.com/v3.1/name/${encodeURIComponent(ctx.argText)}`);
+    const c = d[0];
+    return reply(ctx, box(c.name.common, [
+      `Capital: ${c.capital?.[0] || '—'}`, `Region: ${c.region}`, `Population: ${c.population.toLocaleString('en-US')}`,
+      `Currency: ${Object.values(c.currencies || {}).map(v => `${v.name} (${v.symbol || ''})`).join(', ') || '—'}`,
+      `Languages: ${Object.values(c.languages || {}).join(', ') || '—'}`,
+    ]));
+  });
+});
+def('Search & Info', 'currency', 'Convert currency (live rates)', 'currency <amount> <from> <to>', ctx => {
+  const [amount, from, to] = ctx.args;
+  if (!amount || !from || !to || !Number.isFinite(Number(amount))) return usage(ctx, 'currency 100 USD TZS');
+  return api(ctx, 'exchange rates', async () => {
+    const d = await fetchJson(`https://api.frankfurter.dev/v1/latest?base=${from.toUpperCase()}&symbols=${to.toUpperCase()}`);
+    const rate = d.rates?.[to.toUpperCase()];
+    if (!rate) throw new Error('unknown currency');
+    return reply(ctx, `💱 ${fmtNum(Number(amount))} ${from.toUpperCase()} = ${fmtNum(Number(amount) * rate)} ${to.toUpperCase()}\nRate: 1 ${from.toUpperCase()} = ${fmtNum(rate)} ${to.toUpperCase()} (${d.date})`);
+  });
+}, ['convertmoney', 'exchange']);
+def('Search & Info', 'rates', 'Today\'s rates for a currency', 'rates [base]', ctx => {
+  const base = (ctx.args[0] || 'USD').toUpperCase();
+  const symbols = ['USD', 'EUR', 'GBP', 'KES', 'UGX', 'ZAR', 'INR', 'CNY'].filter(s => s !== base).join(',');
+  return api(ctx, 'exchange rates', async () => {
+    const d = await fetchJson(`https://api.frankfurter.dev/v1/latest?base=${base}&symbols=${symbols}`);
+    const lines = Object.entries(d.rates).map(([k, v]) => `1 ${base} = ${fmtNum(v)} ${k}`);
+    return reply(ctx, box(`Rates · ${base} (${d.date})`, lines));
+  });
+});
+def('Search & Info', 'crypto', 'Cryptocurrency price', 'crypto <btc|eth|...>', ctx => {
+  const ids = { btc: 'bitcoin', eth: 'ethereum', usdt: 'tether', bnb: 'binancecoin', sol: 'solana', xrp: 'ripple', doge: 'dogecoin', ada: 'cardano', ton: 'the-open-network', trx: 'tron' };
+  const id = ids[(ctx.args[0] || 'btc').toLowerCase()] || (ctx.args[0] || 'bitcoin').toLowerCase();
+  return api(ctx, 'crypto prices', async () => {
+    const d = await fetchJson(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(id)}&vs_currencies=usd&include_24hr_change=true`);
+    const row = d[id];
+    if (!row) throw new Error('unknown coin');
+    return reply(ctx, `🪙 ${id}: $${fmtNum(row.usd)} (${row.usd_24h_change >= 0 ? '+' : ''}${row.usd_24h_change.toFixed(2)}% in 24h)`);
+  });
+});
+def('Search & Info', 'stock', 'Stock quote', 'stock <symbol>', ctx => {
+  const symbol = (ctx.args[0] || '').toLowerCase();
+  if (!symbol) return usage(ctx, 'stock AAPL');
+  const stooqSymbol = symbol.includes('.') ? symbol : `${symbol}.us`;
+  return api(ctx, 'stock quotes', async () => {
+    const csv = await fetchText(`https://stooq.com/q/l/?s=${encodeURIComponent(stooqSymbol)}&f=sd2t2ohlcv&h&e=csv`);
+    const row = csv.trim().split('\n')[1]?.split(',');
+    if (!row || row[3] === 'N/D') throw new Error('unknown symbol');
+    return reply(ctx, box(`Stock · ${row[0]}`, [`Date: ${row[1]}`, `Open: ${row[3]}`, `High: ${row[4]}`, `Low: ${row[5]}`, `Close: ${row[6]}`, `Volume: ${Number(row[7]).toLocaleString('en-US')}`]));
+  });
+});
+def('Search & Info', 'ytinfo', 'YouTube video info', 'ytinfo <youtube link>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'ytinfo <youtube link>');
+  return api(ctx, 'YouTube info', async () => {
+    const d = await fetchJson(`https://www.youtube.com/oembed?url=${encodeURIComponent(ctx.argText)}&format=json`);
+    await send(ctx, { image: { url: d.thumbnail_url }, caption: `🎬 ${d.title}\nChannel: ${d.author_name}` });
+  });
+}, ['youtube']);
+def('Search & Info', 'tiktokinfo', 'TikTok video info', 'tiktokinfo <tiktok link>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'tiktokinfo <tiktok link>');
+  return api(ctx, 'TikTok info', async () => {
+    const d = await fetchJson(`https://www.tiktok.com/oembed?url=${encodeURIComponent(ctx.argText)}`);
+    await send(ctx, { image: { url: d.thumbnail_url }, caption: `🎵 ${d.title}\nBy: ${d.author_name}` });
+  });
+});
+def('Search & Info', 'github', 'GitHub user info', 'github <username>', ctx => {
+  if (!ctx.args[0]) return usage(ctx, 'github <username>');
+  return api(ctx, 'GitHub', async () => {
+    const d = await fetchJson(`https://api.github.com/users/${encodeURIComponent(ctx.args[0])}`);
+    return reply(ctx, box(`GitHub · ${d.login}`, [
+      ...(d.name ? [`Name: ${d.name}`] : []), `Repos: ${d.public_repos}`, `Followers: ${d.followers}`, `Following: ${d.following}`, d.html_url,
+    ]));
+  });
+});
+def('Search & Info', 'npm', 'npm package info', 'npm <package>', ctx => {
+  if (!ctx.args[0]) return usage(ctx, 'npm <package>');
+  return api(ctx, 'npm', async () => {
+    const d = await fetchJson(`https://registry.npmjs.org/${encodeURIComponent(ctx.args[0])}`);
+    return reply(ctx, box(`npm · ${d.name}`, [`Latest: ${d['dist-tags']?.latest || '—'}`, (d.description || '').slice(0, 300), `https://www.npmjs.com/package/${d.name}`]));
+  });
+});
+def('Search & Info', 'pypi', 'PyPI package info', 'pypi <package>', ctx => {
+  if (!ctx.args[0]) return usage(ctx, 'pypi <package>');
+  return api(ctx, 'PyPI', async () => {
+    const d = await fetchJson(`https://pypi.org/pypi/${encodeURIComponent(ctx.args[0])}/json`);
+    return reply(ctx, box(`PyPI · ${d.info.name}`, [`Version: ${d.info.version}`, (d.info.summary || '').slice(0, 300), d.info.package_url]));
+  });
+});
+def('Search & Info', 'pokemon', 'Pokémon info', 'pokemon <name>', ctx => {
+  if (!ctx.args[0]) return usage(ctx, 'pokemon pikachu');
+  return api(ctx, 'Pokédex data', async () => {
+    const d = await fetchJson(`https://pokeapi.co/api/v2/pokemon/${encodeURIComponent(ctx.args[0].toLowerCase())}`);
+    const caption = box(d.name, [
+      `Type: ${d.types.map(t => t.type.name).join(', ')}`, `Height: ${d.height / 10} m`, `Weight: ${d.weight / 10} kg`,
+      `Abilities: ${d.abilities.map(a => a.ability.name).join(', ')}`,
+    ]);
+    const img = d.sprites?.other?.['official-artwork']?.front_default || d.sprites?.front_default;
+    return img ? send(ctx, { image: { url: img }, caption }) : reply(ctx, caption);
+  });
+});
+def('Search & Info', 'book', 'Search for a book', 'book <title>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'book <title>');
+  return api(ctx, 'books', async () => {
+    const d = await fetchJson(`https://openlibrary.org/search.json?title=${encodeURIComponent(ctx.argText)}&limit=3`);
+    if (!d.docs?.length) throw new Error('not found');
+    return reply(ctx, box('Books', d.docs.map(b => `${b.title} — ${b.author_name?.[0] || 'Unknown'} (${b.first_publish_year || '—'})`)));
+  });
+});
+def('Search & Info', 'song', 'Search for a song', 'song <title or artist>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'song <title or artist>');
+  return api(ctx, 'songs', async () => {
+    const d = await fetchJson(`https://itunes.apple.com/search?term=${encodeURIComponent(ctx.argText)}&media=music&limit=3`);
+    if (!d.results?.length) throw new Error('not found');
+    return reply(ctx, box('Songs', d.results.map(s => `${s.trackName} — ${s.artistName} (${s.collectionName || ''})`)));
+  });
+});
+def('Search & Info', 'recipe', 'Find a recipe', 'recipe <meal>', ctx => {
+  if (!ctx.argText) return usage(ctx, 'recipe <meal>');
+  return api(ctx, 'recipes', async () => {
+    const d = await fetchJson(`https://www.themealdb.com/api/json/v1/1/search.php?s=${encodeURIComponent(ctx.argText)}`);
+    const meal = d.meals?.[0];
+    if (!meal) throw new Error('not found');
+    const ingredients = [];
+    for (let i = 1; i <= 20; i++) if (meal[`strIngredient${i}`]) ingredients.push(`${meal[`strIngredient${i}`]} ${meal[`strMeasure${i}`] || ''}`.trim());
+    return reply(ctx, `🍳 ${meal.strMeal} (${meal.strArea})\n\nIngredients:\n${ingredients.join('\n')}\n\n${meal.strInstructions.slice(0, 1500)}`);
+  });
+});
+def('Search & Info', 'news', 'Top tech headlines (Hacker News)', 'news', ctx => api(ctx, 'headlines', async () => {
+  const ids = await fetchJson('https://hacker-news.firebaseio.com/v0/topstories.json');
+  const items = await Promise.all(ids.slice(0, 5).map(id => fetchJson(`https://hacker-news.firebaseio.com/v0/item/${id}.json`)));
+  return reply(ctx, box('Top Headlines', items.map((it, i) => `${i + 1}. ${it.title}`)));
+}));
+def('Search & Info', 'earthquake', 'Latest strong earthquakes', 'earthquake', ctx => api(ctx, 'earthquake data', async () => {
+  const d = await fetchJson('https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/4.5_day.geojson');
+  const lines = d.features.slice(0, 5).map(f => `M${f.properties.mag} — ${f.properties.place}`);
+  return reply(ctx, box('Earthquakes (24h, M4.5+)', lines.length ? lines : ['None reported.']));
+}));
+def('Search & Info', 'bible', 'Bible verse', 'bible [John 3:16]', ctx => api(ctx, 'the verse', async () => {
+  const ref = ctx.argText || 'John 3:16';
+  const d = await fetchJson(`https://bible-api.com/${encodeURIComponent(ref)}`);
+  return reply(ctx, `📖 ${d.reference}\n${d.text.trim()}`);
+}));
+def('Search & Info', 'quran', 'Random Qur\'an verse (English)', 'quran', ctx => api(ctx, 'the verse', async () => {
+  const d = await fetchJson('https://api.alquran.cloud/v1/ayah/random/en.asad');
+  return reply(ctx, `📖 ${d.data.surah.englishName} ${d.data.numberInSurah}\n${d.data.text}`);
+}));
+def('Search & Info', 'ipinfo', 'IP address info', 'ipinfo <ip>', ctx => {
+  if (!ctx.args[0]) return usage(ctx, 'ipinfo <ip>');
+  return api(ctx, 'IP info', async () => {
+    const d = await fetchJson(`https://ipapi.co/${encodeURIComponent(ctx.args[0])}/json/`);
+    if (d.error) throw new Error('bad ip');
+    return reply(ctx, box(`IP · ${d.ip}`, [`Country: ${d.country_name}`, `City: ${d.city}`, `Region: ${d.region}`, `ISP: ${d.org || '—'}`, `Timezone: ${d.timezone}`]));
+  });
+});
+def('Search & Info', 'dns', 'DNS lookup', 'dns <domain> [type]', ctx => {
+  if (!ctx.args[0]) return usage(ctx, 'dns example.com [A|MX|TXT]');
+  const type = (ctx.args[1] || 'A').toUpperCase();
+  return api(ctx, 'DNS records', async () => {
+    const d = await fetchJson(`https://dns.google/resolve?name=${encodeURIComponent(ctx.args[0])}&type=${encodeURIComponent(type)}`);
+    const answers = (d.Answer || []).map(a => a.data);
+    return reply(ctx, box(`DNS · ${ctx.args[0]} ${type}`, answers.length ? answers.slice(0, 10) : ['No records found.']));
+  });
+});
+def('Search & Info', 'domaininfo', 'Domain registration info (RDAP)', 'domaininfo <domain>', ctx => {
+  if (!ctx.args[0]) return usage(ctx, 'domaininfo <domain>');
+  return api(ctx, 'domain info', async () => {
+    const d = await fetchJson(`https://rdap.org/domain/${encodeURIComponent(ctx.args[0])}`);
+    const events = Object.fromEntries((d.events || []).map(e => [e.eventAction, e.eventDate?.slice(0, 10)]));
+    return reply(ctx, box(`Domain · ${d.ldhName}`, [
+      `Status: ${(d.status || []).join(', ') || '—'}`,
+      ...(events.registration ? [`Registered: ${events.registration}`] : []),
+      ...(events.expiration ? [`Expires: ${events.expiration}`] : []),
+    ]));
+  });
+});
+
+// ---------- Converters ----------
+const CONVERTERS = [
+  // [name, from, to, convert]
+  ['km2mi', 'km', 'miles', v => v * 0.621371], ['mi2km', 'miles', 'km', v => v * 1.60934],
+  ['m2ft', 'm', 'ft', v => v * 3.28084], ['ft2m', 'ft', 'm', v => v * 0.3048],
+  ['cm2in', 'cm', 'inches', v => v * 0.393701], ['in2cm', 'inches', 'cm', v => v * 2.54],
+  ['kg2lb', 'kg', 'lb', v => v * 2.20462], ['lb2kg', 'lb', 'kg', v => v * 0.453592],
+  ['g2oz', 'g', 'oz', v => v * 0.035274], ['oz2g', 'oz', 'g', v => v * 28.3495],
+  ['l2gal', 'litres', 'gallons', v => v * 0.264172], ['gal2l', 'gallons', 'litres', v => v * 3.78541],
+  ['c2f', '°C', '°F', v => v * 9 / 5 + 32], ['f2c', '°F', '°C', v => (v - 32) * 5 / 9],
+  ['c2k', '°C', 'K', v => v + 273.15], ['k2c', 'K', '°C', v => v - 273.15],
+  ['kmh2mph', 'km/h', 'mph', v => v * 0.621371], ['mph2kmh', 'mph', 'km/h', v => v * 1.60934],
+  ['sec2min', 'seconds', 'minutes', v => v / 60], ['min2sec', 'minutes', 'seconds', v => v * 60],
+  ['hour2min', 'hours', 'minutes', v => v * 60], ['day2hour', 'days', 'hours', v => v * 24],
+  ['week2day', 'weeks', 'days', v => v * 7], ['year2day', 'years', 'days', v => v * 365.25],
+  ['kb2mb', 'KB', 'MB', v => v / 1024], ['mb2gb', 'MB', 'GB', v => v / 1024],
+  ['gb2mb', 'GB', 'MB', v => v * 1024], ['mb2kb', 'MB', 'KB', v => v * 1024],
+  ['deg2rad', 'degrees', 'radians', v => v * Math.PI / 180], ['rad2deg', 'radians', 'degrees', v => v * 180 / Math.PI],
+  ['acre2ha', 'acres', 'hectares', v => v * 0.404686], ['ha2acre', 'hectares', 'acres', v => v * 2.47105],
+  ['sqm2sqft', 'm²', 'ft²', v => v * 10.7639], ['sqft2sqm', 'ft²', 'm²', v => v * 0.092903],
+  ['ml2l', 'ml', 'litres', v => v / 1000], ['l2ml', 'litres', 'ml', v => v * 1000],
+];
+for (const [name, from, to, convert] of CONVERTERS) {
+  def('Converters', name, `Convert ${from} to ${to}`, `${name} <value>`, ctx => {
+    const v = Number(ctx.args[0]);
+    if (!Number.isFinite(v)) return usage(ctx, `${name} <value>  e.g. ${name} 10`);
+    return reply(ctx, `${fmtNum(v)} ${from} = ${fmtNum(convert(v))} ${to}`);
+  });
+}
+
+// ---------- Math ----------
+const UNARY_MATH = [
+  ['sqrt', 'Square root', Math.sqrt], ['square', 'Square a number', v => v ** 2],
+  ['cube', 'Cube a number', v => v ** 3], ['cbrt', 'Cube root', Math.cbrt],
+  ['abs', 'Absolute value', Math.abs], ['round', 'Round to nearest integer', Math.round],
+  ['floor', 'Round down', Math.floor], ['ceil', 'Round up', Math.ceil],
+  ['log', 'Log base 10', Math.log10], ['ln', 'Natural log', Math.log],
+  ['exp', 'e to the power of x', Math.exp],
+  ['sin', 'Sine (degrees)', v => Math.sin(v * Math.PI / 180)],
+  ['cos', 'Cosine (degrees)', v => Math.cos(v * Math.PI / 180)],
+  ['tan', 'Tangent (degrees)', v => Math.tan(v * Math.PI / 180)],
+  ['factorial', 'Factorial', v => { if (v < 0 || v > 170 || !Number.isInteger(v)) throw new Error('range'); let r = 1; for (let i = 2; i <= v; i++) r *= i; return r; }],
+  ['double', 'Double a number', v => v * 2], ['half', 'Half a number', v => v / 2],
+  ['reciprocal', 'Reciprocal (1/x)', v => 1 / v],
+];
+for (const [name, description, fn] of UNARY_MATH) {
+  def('Math', name, description, `${name} <number>`, ctx => {
+    const v = Number(ctx.args[0]);
+    if (!Number.isFinite(v)) return usage(ctx, `${name} <number>`);
+    try {
+      const out = fn(v);
+      if (!Number.isFinite(out)) throw new Error('range');
+      return reply(ctx, `${name}(${fmtNum(v)}) = ${fmtNum(out)}`);
+    } catch { return fail(ctx, `That value is out of range for ${name}.`); }
+  });
+}
+function numbersArg(ctx) {
+  const nums = (ctx.args || []).map(Number);
+  return nums.length && nums.every(Number.isFinite) ? nums : null;
+}
+def('Math', 'sum', 'Add numbers', 'sum 1 2 3', ctx => {
+  const n = numbersArg(ctx); if (!n) return usage(ctx, 'sum <numbers...>');
+  return reply(ctx, `${n.join(' + ')} = ${fmtNum(n.reduce((a, b) => a + b, 0))}`);
+});
+def('Math', 'average', 'Average of numbers', 'average 10 20 30', ctx => {
+  const n = numbersArg(ctx); if (!n) return usage(ctx, 'average <numbers...>');
+  return reply(ctx, `Average: ${fmtNum(n.reduce((a, b) => a + b, 0) / n.length)}`);
+}, ['avg', 'mean']);
+def('Math', 'median', 'Median of numbers', 'median 1 3 9', ctx => {
+  const n = numbersArg(ctx); if (!n) return usage(ctx, 'median <numbers...>');
+  const s = [...n].sort((a, b) => a - b);
+  const mid = s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+  return reply(ctx, `Median: ${fmtNum(mid)}`);
+});
+def('Math', 'min', 'Smallest number', 'min 4 2 9', ctx => {
+  const n = numbersArg(ctx); if (!n) return usage(ctx, 'min <numbers...>');
+  return reply(ctx, `Min: ${fmtNum(Math.min(...n))}`);
+});
+def('Math', 'max', 'Largest number', 'max 4 2 9', ctx => {
+  const n = numbersArg(ctx); if (!n) return usage(ctx, 'max <numbers...>');
+  return reply(ctx, `Max: ${fmtNum(Math.max(...n))}`);
+});
+def('Math', 'percent', 'Percentage of a number', 'percent <pct> <number>', ctx => {
+  const [pct, value] = ctx.args.map(Number);
+  if (!Number.isFinite(pct) || !Number.isFinite(value)) return usage(ctx, 'percent 15 20000');
+  return reply(ctx, `${fmtNum(pct)}% of ${fmtNum(value)} = ${fmtNum(pct / 100 * value)}`);
+});
+def('Math', 'gcd', 'Greatest common divisor', 'gcd 24 36', ctx => {
+  const [a, b] = ctx.args.map(Number);
+  if (!Number.isInteger(a) || !Number.isInteger(b)) return usage(ctx, 'gcd <a> <b>');
+  let x = Math.abs(a); let y = Math.abs(b);
+  while (y) { [x, y] = [y, x % y]; }
+  return reply(ctx, `GCD(${a}, ${b}) = ${x}`);
+});
+def('Math', 'lcm', 'Least common multiple', 'lcm 4 6', ctx => {
+  const [a, b] = ctx.args.map(Number);
+  if (!Number.isInteger(a) || !Number.isInteger(b) || !a || !b) return usage(ctx, 'lcm <a> <b>');
+  let x = Math.abs(a); let y = Math.abs(b);
+  while (y) { [x, y] = [y, x % y]; }
+  return reply(ctx, `LCM(${a}, ${b}) = ${Math.abs(a * b) / x}`);
+});
+def('Math', 'isprime', 'Check if a number is prime', 'isprime 97', ctx => {
+  const n = Number(ctx.args[0]);
+  if (!Number.isInteger(n)) return usage(ctx, 'isprime <number>');
+  let prime = n >= 2;
+  for (let i = 2; prime && i * i <= n; i++) if (n % i === 0) prime = false;
+  return reply(ctx, prime ? `✅ ${n} is prime.` : `❌ ${n} is not prime.`);
+}, ['prime']);
+def('Math', 'fibonacci', 'First n Fibonacci numbers', 'fibonacci <n>', ctx => {
+  const n = clamp(parseInt(ctx.args[0], 10) || 0, 1, 50);
+  if (!ctx.args[0]) return usage(ctx, 'fibonacci <n>');
+  const seq = [0, 1];
+  while (seq.length < n) seq.push(seq[seq.length - 1] + seq[seq.length - 2]);
+  return reply(ctx, seq.slice(0, n).join(', '));
+}, ['fib']);
+def('Math', 'areacircle', 'Area of a circle from radius', 'areacircle <radius>', ctx => {
+  const r = Number(ctx.args[0]); if (!Number.isFinite(r)) return usage(ctx, 'areacircle <radius>');
+  return reply(ctx, `Area = π × ${fmtNum(r)}² = ${fmtNum(Math.PI * r ** 2)}`);
+});
+def('Math', 'arearectangle', 'Area of a rectangle', 'arearectangle <length> <width>', ctx => {
+  const [l, w] = ctx.args.map(Number);
+  if (!Number.isFinite(l) || !Number.isFinite(w)) return usage(ctx, 'arearectangle <length> <width>');
+  return reply(ctx, `Area = ${fmtNum(l)} × ${fmtNum(w)} = ${fmtNum(l * w)}`);
+});
+def('Math', 'areatriangle', 'Area of a triangle', 'areatriangle <base> <height>', ctx => {
+  const [b, h] = ctx.args.map(Number);
+  if (!Number.isFinite(b) || !Number.isFinite(h)) return usage(ctx, 'areatriangle <base> <height>');
+  return reply(ctx, `Area = ½ × ${fmtNum(b)} × ${fmtNum(h)} = ${fmtNum(0.5 * b * h)}`);
+});
+def('Math', 'perimetercircle', 'Circumference of a circle', 'perimetercircle <radius>', ctx => {
+  const r = Number(ctx.args[0]); if (!Number.isFinite(r)) return usage(ctx, 'perimetercircle <radius>');
+  return reply(ctx, `Circumference = 2π × ${fmtNum(r)} = ${fmtNum(2 * Math.PI * r)}`);
+}, ['circumference']);
+def('Math', 'pythagoras', 'Hypotenuse from two sides', 'pythagoras <a> <b>', ctx => {
+  const [a, b] = ctx.args.map(Number);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return usage(ctx, 'pythagoras <a> <b>');
+  return reply(ctx, `Hypotenuse = √(${fmtNum(a)}² + ${fmtNum(b)}²) = ${fmtNum(Math.hypot(a, b))}`);
+});
+def('Math', 'power', 'Raise a number to a power', 'power <base> <exponent>', ctx => {
+  const [a, b] = ctx.args.map(Number);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return usage(ctx, 'power 2 10');
+  return reply(ctx, `${fmtNum(a)}^${fmtNum(b)} = ${fmtNum(a ** b)}`);
+});
+
+// ---------- Clocks (city timezones) ----------
+const CLOCKS = [
+  ['dar', 'Dar es Salaam', 'Africa/Dar_es_Salaam'], ['nairobi', 'Nairobi', 'Africa/Nairobi'],
+  ['kampala', 'Kampala', 'Africa/Kampala'], ['kigali', 'Kigali', 'Africa/Kigali'],
+  ['lagos', 'Lagos', 'Africa/Lagos'], ['accra', 'Accra', 'Africa/Accra'],
+  ['cairo', 'Cairo', 'Africa/Cairo'], ['johannesburg', 'Johannesburg', 'Africa/Johannesburg'],
+  ['london', 'London', 'Europe/London'], ['paris', 'Paris', 'Europe/Paris'],
+  ['berlin', 'Berlin', 'Europe/Berlin'], ['madrid', 'Madrid', 'Europe/Madrid'],
+  ['rome', 'Rome', 'Europe/Rome'], ['amsterdam', 'Amsterdam', 'Europe/Amsterdam'],
+  ['moscow', 'Moscow', 'Europe/Moscow'], ['istanbul', 'Istanbul', 'Europe/Istanbul'],
+  ['dubai', 'Dubai', 'Asia/Dubai'], ['karachi', 'Karachi', 'Asia/Karachi'],
+  ['mumbai', 'Mumbai', 'Asia/Kolkata'], ['dhaka', 'Dhaka', 'Asia/Dhaka'],
+  ['jakarta', 'Jakarta', 'Asia/Jakarta'], ['singapore', 'Singapore', 'Asia/Singapore'],
+  ['beijing', 'Beijing', 'Asia/Shanghai'], ['tokyo', 'Tokyo', 'Asia/Tokyo'],
+  ['seoul', 'Seoul', 'Asia/Seoul'], ['sydney', 'Sydney', 'Australia/Sydney'],
+  ['newyork', 'New York', 'America/New_York'], ['chicago', 'Chicago', 'America/Chicago'],
+  ['denver', 'Denver', 'America/Denver'], ['losangeles', 'Los Angeles', 'America/Los_Angeles'],
+  ['toronto', 'Toronto', 'America/Toronto'], ['saopaulo', 'São Paulo', 'America/Sao_Paulo'],
+  ['utc', 'UTC', 'UTC'],
+];
+for (const [slug, city, tz] of CLOCKS) {
+  def('Clocks', `time${slug}`, `Current time in ${city}`, `time${slug}`, ctx =>
+    reply(ctx, `🕐 ${city}: ${dateIn(tz)}`), [`${slug}time`]);
+}
+def('Clocks', 'worldclock', 'Time in major cities', 'worldclock', ctx => {
+  const cities = [['Dar es Salaam', 'Africa/Dar_es_Salaam'], ['Nairobi', 'Africa/Nairobi'], ['London', 'Europe/London'], ['Dubai', 'Asia/Dubai'], ['New York', 'America/New_York'], ['Tokyo', 'Asia/Tokyo']];
+  const fmt = tz => new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: true }).format(new Date());
+  return reply(ctx, box('World Clock', cities.map(([c, tz]) => `${c}: ${fmt(tz)}`)));
+});
+
+// ---------- Owner ----------
+def('Owner', 'broadcast', 'Send a message to all groups', 'broadcast <message>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (!ctx.argText) return usage(ctx, 'broadcast <message>');
+  if (typeof ctx.sock.groupFetchAllParticipating !== 'function') return fail(ctx, 'Group list is unavailable on this session.');
+  const groups = Object.keys(await ctx.sock.groupFetchAllParticipating().catch(() => ({})));
+  const limit = Number(setting(ctx, 'broadcastLimit', 50)) || 50;
+  const targets = groups.slice(0, limit);
+  if (!targets.length) return fail(ctx, 'This number is not in any group yet.');
+  let sent = 0;
+  for (const jid of targets) {
+    try { await ctx.sock.sendMessage(jid, withForwardedFromChannel(ctx.settings || {}, { text: ctx.argText })); sent += 1; } catch { /* skip failed group */ }
+    await sleep(Number(setting(ctx, 'broadcastDelayMs', 300)) || 0);
+  }
+  return reply(ctx, `📢 Broadcast sent to ${sent}/${targets.length} group(s).`);
+}, ['bc']);
+def('Owner', 'broadcastto', 'Send a message to one number/chat', 'broadcastto <number> <message>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const [target, ...rest] = ctx.args;
+  if (!target || !rest.length) return usage(ctx, 'broadcastto <number> <message>');
+  try {
+    await ctx.sock.sendMessage(toJid(target), withForwardedFromChannel(ctx.settings || {}, { text: rest.join(' ') }));
+    return reply(ctx, `✅ Sent to ${target}.`);
+  } catch { return fail(ctx, 'Could not send to that number.'); }
+});
+def('Owner', 'restart', 'Restart the bot process', 'restart', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (setting(ctx, 'allowRestart') === false) return fail(ctx, 'Restart is disabled in settings (allow_restart).');
+  await reply(ctx, '♻️ Restarting…');
+  if (typeof ctx.restart === 'function') return ctx.restart();
+  setTimeout(() => process.exit(0), 500);
+});
+def('Owner', 'setprefix', 'Change the command prefix', 'setprefix <prefix>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const next = (ctx.args[0] || '').trim();
+  if (!next || next.length > 3 || /[a-z0-9\s]/i.test(next)) return usage(ctx, 'setprefix .  (1-3 symbols, e.g. . ! # /)');
+  await saveSetting(ctx, 'prefix', next);
+  ctx.prefix = next;
+  return reply(ctx, `✅ Prefix changed to ${next}\nTry ${next}menu`);
+});
+def('Owner', 'setbotname', 'Change the bot name', 'setbotname <name>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (!ctx.argText) return usage(ctx, 'setbotname <name>');
+  await saveSetting(ctx, 'bot_name', ctx.argText.slice(0, 40));
+  return reply(ctx, `✅ Bot name changed to ${ctx.argText.slice(0, 40)}`);
+});
+def('Owner', 'settings', 'Show current settings (secrets hidden)', 'settings', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const lines = Object.entries(ctx.settings || {})
+    .filter(([k]) => !/(key|token|secret|password)/i.test(k))
+    .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v).slice(0, 80) : v}`);
+  return reply(ctx, box('Settings', lines.length ? lines : ['No settings loaded. Defaults are in use.']));
+});
+def('Owner', 'stats', 'Bot statistics', 'stats', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  let groups = '—';
+  if (typeof ctx.sock.groupFetchAllParticipating === 'function') {
+    groups = Object.keys(await ctx.sock.groupFetchAllParticipating().catch(() => ({}))).length;
+  }
+  const mem = Math.round(process.memoryUsage().rss / 1048576);
+  return reply(ctx, box('Stats', [
+    `Uptime: ${uptimeText()}`, `Commands: ${countCommands()}`, `Groups: ${groups}`,
+    `Memory: ${mem} MB`, `Number: ${ctx.session?.number || userPart(ctx.sock?.user?.id) || 'unknown'}`,
+  ]));
+});
+def('Owner', 'groups', 'List groups this number is in', 'groups', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (typeof ctx.sock.groupFetchAllParticipating !== 'function') return fail(ctx, 'Group list is unavailable on this session.');
+  const groups = Object.values(await ctx.sock.groupFetchAllParticipating().catch(() => ({})));
+  if (!groups.length) return reply(ctx, 'This number is not in any group yet.');
+  return reply(ctx, box(`Groups (${groups.length})`, groups.slice(0, 30).map(g => `${g.subject} (${g.participants?.length ?? '—'})`)));
+});
+def('Owner', 'chats', 'Count groups/chats for broadcast', 'chats', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (typeof ctx.sock.groupFetchAllParticipating !== 'function') return fail(ctx, 'Chat list is unavailable on this session.');
+  const groups = Object.keys(await ctx.sock.groupFetchAllParticipating().catch(() => ({})));
+  return reply(ctx, `Groups reachable for broadcast: ${groups.length}`);
+});
+def('Owner', 'block', 'Block a number', 'block <number>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const [target] = targetsOf(ctx);
+  if (!target) return usage(ctx, 'block <number>');
+  try { await ctx.sock.updateBlockStatus(target, 'block'); return reply(ctx, `🚫 Blocked ${userPart(target)}.`); }
+  catch { return fail(ctx, 'Could not block that number.'); }
+});
+def('Owner', 'unblock', 'Unblock a number', 'unblock <number>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const [target] = targetsOf(ctx);
+  if (!target) return usage(ctx, 'unblock <number>');
+  try { await ctx.sock.updateBlockStatus(target, 'unblock'); return reply(ctx, `✅ Unblocked ${userPart(target)}.`); }
+  catch { return fail(ctx, 'Could not unblock that number.'); }
+});
+def('Owner', 'ban', 'Ban a user from using the bot', 'ban @user', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const [target] = targetsOf(ctx);
+  if (!target) return usage(ctx, 'ban @user');
+  const banned = [...new Set([...(setting(ctx, 'bannedNumbers', []) || []), userPart(target)])];
+  await saveSetting(ctx, 'banned_numbers', banned);
+  return reply(ctx, `🚫 @${userPart(target)} is banned from ${botName(ctx)}.`, { mentions: [target] });
+});
+def('Owner', 'unban', 'Unban a user', 'unban @user', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const [target] = targetsOf(ctx);
+  if (!target) return usage(ctx, 'unban @user');
+  const banned = (setting(ctx, 'bannedNumbers', []) || []).filter(n => userPart(n) !== userPart(target));
+  await saveSetting(ctx, 'banned_numbers', banned);
+  return reply(ctx, `✅ @${userPart(target)} is unbanned.`, { mentions: [target] });
+});
+def('Owner', 'banlist', 'List banned users', 'banlist', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const banned = setting(ctx, 'bannedNumbers', []) || [];
+  return reply(ctx, banned.length ? box('Banned', banned.map(n => `+${userPart(n)}`)) : 'No banned users.');
+});
+def('Owner', 'addowner', 'Add an owner number', 'addowner <number>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const [target] = targetsOf(ctx);
+  if (!target) return usage(ctx, 'addowner <number>');
+  const owners = [...new Set([...(setting(ctx, 'ownerNumbers', []) || []), userPart(target)])];
+  await saveSetting(ctx, 'owner_numbers', owners);
+  return reply(ctx, `✅ +${userPart(target)} is now an owner.`);
+});
+def('Owner', 'delowner', 'Remove an owner number', 'delowner <number>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const [target] = targetsOf(ctx);
+  if (!target) return usage(ctx, 'delowner <number>');
+  const owners = (setting(ctx, 'ownerNumbers', []) || []).filter(n => userPart(n) !== userPart(target));
+  await saveSetting(ctx, 'owner_numbers', owners);
+  return reply(ctx, `✅ +${userPart(target)} removed from owners.`);
+});
+def('Owner', 'setbio', 'Set the bot profile bio/status', 'setbio <text>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (!ctx.argText) return usage(ctx, 'setbio <text>');
+  try { await ctx.sock.updateProfileStatus(ctx.argText); return reply(ctx, '✅ Bio updated.'); }
+  catch { return fail(ctx, 'Could not update the bio.'); }
+});
+def('Owner', 'setname', 'Set the bot profile name', 'setname <name>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (!ctx.argText) return usage(ctx, 'setname <name>');
+  try { await ctx.sock.updateProfileName(ctx.argText); return reply(ctx, '✅ Profile name updated.'); }
+  catch { return fail(ctx, 'Could not update the profile name.'); }
+});
+def('Owner', 'setpp', 'Set bot profile picture from a quoted image', 'setpp (quote an image)', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const buf = await quotedBuffer(ctx, ['imageMessage'], 'Quote an image, then send this command.');
+  if (!buf) return;
+  try { await ctx.sock.updateProfilePicture(ctx.sock.user.id, buf); return reply(ctx, '✅ Profile picture updated.'); }
+  catch { return fail(ctx, 'Could not update the profile picture.'); }
+});
+def('Owner', 'removepp', 'Remove the bot profile picture', 'removepp', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  try { await ctx.sock.removeProfilePicture(ctx.sock.user.id); return reply(ctx, '✅ Profile picture removed.'); }
+  catch { return fail(ctx, 'Could not remove the profile picture.'); }
+});
+def('Owner', 'mode', 'Public mode (everyone) or self mode (owner only)', 'mode public|self', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const mode = (ctx.args[0] || '').toLowerCase();
+  if (!['public', 'self'].includes(mode)) return reply(ctx, `Mode: ${setting(ctx, 'mode', 'public')}\nUsage: ${prefixOf(ctx)}mode public|self`);
+  await saveSetting(ctx, 'mode', mode);
+  return reply(ctx, `✅ Mode: ${mode}${mode === 'self' ? ' (only owner commands work)' : ''}`);
+});
+def('Owner', 'autoread', 'Auto-read incoming messages on/off', 'autoread on|off', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const arg = (ctx.args[0] || '').toLowerCase();
+  if (!['on', 'off'].includes(arg)) return reply(ctx, `Auto-read: ${setting(ctx, 'autoread') ? 'ON' : 'OFF'}\nUsage: ${prefixOf(ctx)}autoread on|off`);
+  await saveSetting(ctx, 'autoread', arg === 'on');
+  return reply(ctx, `✅ Auto-read: ${arg.toUpperCase()}`);
+});
+def('Owner', 'clearwarnings', 'Clear all warnings in this group', 'clearwarnings', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  for (const key of [...state.warnings.keys()]) if (key.startsWith(`${ctx.jid}:`)) state.warnings.delete(key);
+  return reply(ctx, '✅ All warnings cleared for this chat.');
+});
+def('Owner', 'backup', 'Send settings as JSON (secrets hidden)', 'backup', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const safe = Object.fromEntries(Object.entries(ctx.settings || {}).filter(([k]) => !/(key|token|secret|password)/i.test(k)));
+  return reply(ctx, `Settings backup:\n${JSON.stringify(safe, null, 2).slice(0, 3500)}`);
+});
+
+// ---------- dispatcher ----------
+export async function handleCommand(ctx) {
+  if (!ctx?.sock || !ctx.jid) return false;
+  ctx.settings = ctx.settings || {};
+  ctx.prefix = prefixOf(ctx);
+  ctx.sender = ctx.sender || ctx.msg?.key?.participant || ctx.jid;
+  const text = String(ctx.text || '').trim();
+
+  let name = String(ctx.cmd || '').toLowerCase();
+  let args = Array.isArray(ctx.args) ? ctx.args.filter(a => a !== '') : [];
+  if (!name && text) {
+    const body = text.startsWith(ctx.prefix) ? text.slice(ctx.prefix.length).trim() : text;
+    const parts = body.split(/\s+/).filter(Boolean);
+    if (text.startsWith(ctx.prefix) || byName.has((parts[0] || '').toLowerCase())) {
+      name = (parts[0] || '').toLowerCase();
+      if (!args.length) args = parts.slice(1);
+    }
+  }
+  if (!name) return false;
+
+  const cmd = byName.get(name);
+  if (!cmd) {
+    if (ctx.cmd || text.startsWith(ctx.prefix)) {
+      await fail(ctx, `Unknown command "${name}". Try ${ctx.prefix}menu`).catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  ctx.cmdName = cmd.name;
+  ctx.args = args;
+  ctx.argText = args.join(' ').trim();
+
+  // Self mode + bans (owner always passes).
+  if (!isOwner(ctx)) {
+    if (setting(ctx, 'mode', 'public') === 'self') return false;
+    const banned = setting(ctx, 'bannedNumbers', []) || [];
+    if (banned.some(n => userPart(n) === userPart(ctx.sender))) {
+      await fail(ctx, 'You are banned from using this bot.').catch(() => {});
+      return true;
+    }
+  }
+  if (setting(ctx, 'autoread') && typeof ctx.sock.readMessages === 'function' && ctx.msg?.key) {
+    ctx.sock.readMessages([ctx.msg.key]).catch(() => {});
+  }
+
+  try {
+    await cmd.run(ctx);
+  } catch (err) {
+    console.error(`[XBOT] ${cmd.name} failed:`, err?.message || err);
+    await fail(ctx, 'Something went wrong running that command.').catch(() => {});
+  }
+  return true;
+}

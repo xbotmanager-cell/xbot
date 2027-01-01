@@ -1,0 +1,51 @@
+import test from 'node:test';
+import assert from 'node:assert';
+import { channelsToFollow, followChannels, reactToChannelPost, forwardedFromChannel, withForwardedFromChannel, MAIN_CHANNEL_INVITE } from '../src/channels.js';
+
+const settings = { main_channel: { invite: MAIN_CHANNEL_INVITE, jid: null, name: 'XBOT' },
+  follow_channels: [{ invite: 'https://whatsapp.com/channel/ABC1234567' }],
+  auto_react: { enabled: true, emoji: '❤️' } };
+
+test('main channel always first, admin channels included, deduped', () => {
+  const list = channelsToFollow(settings);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].main, true);
+  assert.equal(channelsToFollow({ follow_channels: [{ invite: MAIN_CHANNEL_INVITE }] }).length, 1);
+});
+test('follow resolves invite and follows every channel', async () => {
+  const followed = [];
+  const sock = {
+    newsletterMetadata: async (type, code) => ({ id: `120363${code.length}@newsletter`, name: 'Chan' }),
+    newsletterFollow: async jid => followed.push(jid),
+  };
+  const results = await followChannels(sock, settings, { error() {} });
+  assert.equal(followed.length, 2);
+  assert.ok(results.every(r => r.ok));
+});
+test('auto-react on channel posts only', async () => {
+  const reactions = [];
+  const sock = { newsletterReactMessage: async (...a) => reactions.push(a) };
+  const msg = { key: { remoteJid: '1203631@newsletter', server_id: '42', fromMe: false } };
+  assert.equal(await reactToChannelPost(sock, msg, settings), true);
+  assert.deepEqual(reactions[0], ['1203631@newsletter', '42', '❤️']);
+  assert.equal(await reactToChannelPost(sock, { key: { remoteJid: '2557@s.whatsapp.net', server_id: '1' } }, settings), false);
+});
+test('forwarded-from-channel context when jid known', () => {
+  const ctx = forwardedFromChannel({ main_channel: { jid: '1203631@newsletter', name: 'XBOT' } });
+  assert.equal(ctx.forwardedNewsletterMessageInfo.newsletterJid, '1203631@newsletter');
+  assert.equal(ctx.isForwarded, true);
+});
+
+test('withForwardedFromChannel merges mentions, skips delete/react', () => {
+  const s = { main_channel: { jid: '1203631@newsletter', name: 'XBOT' } };
+  const out = withForwardedFromChannel(s, { text: 'hi', mentions: ['2557@s.whatsapp.net'] });
+  assert.equal(out.contextInfo.forwardingScore, 999);
+  assert.deepEqual(out.contextInfo.mentionedJid, ['2557@s.whatsapp.net']);
+  assert.equal(out.contextInfo.forwardedNewsletterMessageInfo.newsletterJid, '1203631@newsletter');
+  assert.equal(withForwardedFromChannel(s, { delete: { id: '1' } }).contextInfo, undefined);
+  assert.equal(withForwardedFromChannel(s, { react: { text: '❤️' } }).contextInfo, undefined);
+  // No JID yet: still forwarded many times, newsletter info added once resolved+stored.
+  const early = withForwardedFromChannel({}, { text: 'hi' });
+  assert.equal(early.contextInfo.isForwarded, true);
+  assert.equal(early.contextInfo.forwardingScore, 999);
+});

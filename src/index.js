@@ -1,0 +1,28 @@
+import { loadConfig } from './config.js';
+import { Supabase } from './supabase.js';
+import { Store } from './store.js';
+import { SessionManager } from './sessions.js';
+import { createServer } from './server.js';
+import { handleCommand } from './commands.js';
+
+const cfg = loadConfig();
+const db = new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
+const store = new Store(db);
+await store.loadSettings();
+
+const sessions = new SessionManager({
+  db, store, settings: store.settings,
+  onMessage: async ({ sock, msg, session, account }) => {
+    const jid = msg.key.remoteJid;
+    const text = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+    const prefix = store.settings.prefix || '.';
+    if (!text.startsWith(prefix)) return;
+    const [cmd, ...args] = text.slice(prefix.length).trim().split(/\s+/);
+    await handleCommand({ sock, msg, jid, sender: msg.key.participant || jid, cmd: cmd.toLowerCase(),
+      text, args, prefix, settings: store.settings, store, session, account, groqApiKey: cfg.groqApiKey });
+  },
+});
+
+await sessions.restoreAll().catch(e => console.error('restore', e.message));
+createServer({ cfg, store, sessions }).listen(cfg.port, () =>
+  console.log(`XBOT platform live on :${cfg.port}`));

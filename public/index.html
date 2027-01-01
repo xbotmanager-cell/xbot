@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="sw">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="description" content="XBOT — unganisha namba yako, endesha bot yako na lipa kifurushi kwa urahisi.">
+  <title>XBOT — Unganisha Bot Yako</title>
+  <link rel="icon" href="/xbot.webp" type="image/webp">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="XBOT mwanzo">
+      <img src="/xbot.webp" alt="XBOT" width="44" height="44">
+      <span>XBOT</span>
+    </a>
+    <nav class="nav" aria-label="Sehemu za ukurasa">
+      <a href="/" data-nav="home">Mwanzo</a>
+      <a href="/pair" data-nav="pair">Unganisha</a>
+      <a href="/bots" data-nav="bots">Bot Zangu</a>
+      <a href="/bundles" data-nav="bundles">Vifurushi</a>
+      <a href="/referral" data-nav="referral">Alika Rafiki</a>
+      <a href="/account" data-nav="account">Akaunti</a>
+    </nav>
+    <div class="top-actions">
+      <span id="accountPill" class="pill pill-muted">Inaandaa akaunti…</span>
+      <a href="/admin" data-nav="admin" class="btn btn-ghost btn-small">Admin</a>
+    </div>
+  </header>
+
+  <main id="juu" class="wrap">
+    <!-- HERO -->
+    <section class="hero" data-page="home" aria-labelledby="heroTitle">
+      <div class="hero-copy">
+        <p class="eyebrow">xbot.lupinverse.site</p>
+        <h1 id="heroTitle">XBOT</h1>
+        <p class="hero-lead">Unganisha namba yako kwa sekunde chache. Hakuna kusajili, hakuna password — akaunti yako inatengenezwa yenyewe ukifungua ukurasa huu.</p>
+        <div class="hero-actions">
+          <a class="btn btn-light" href="/pair">Unganisha namba sasa</a>
+          <a class="btn btn-outline-light" href="/bundles">Angalia vifurushi</a>
+        </div>
+        <ul class="hero-points">
+          <li>Pairing code au QR</li>
+          <li>Trial ya bure kwanza</li>
+          <li>Lipa kwa simu — HarakaPay</li>
+        </ul>
+      </div>
+      <div class="hero-card" aria-live="polite">
+        <img class="hero-logo" src="/xbot.webp" alt="Nembo ya XBOT" width="132" height="132">
+        <div class="trial-box">
+          <span class="label">Hali ya trial / kifurushi</span>
+          <strong id="trialStatus">Inapakia…</strong>
+          <span id="trialCountdown" class="muted">Subiri kidogo</span>
+          <div class="progress" aria-hidden="true"><span id="trialBar"></span></div>
+        </div>
+      </div>
+    </section>
+
+    <div id="globalAlert" class="alert" role="alert" hidden></div>
+
+    <!-- ACCOUNT -->
+    <section class="grid grid-2" data-page="account" aria-label="Akaunti yako">
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <p class="eyebrow dark">Akaunti yako</p>
+            <h2>Hakuna login — hii ni yako</h2>
+          </div>
+          <span id="accountState" class="pill">Inapakia</span>
+        </div>
+        <p class="muted">Tumeitengeneza kiotomatiki kwa kifaa hiki. Hifadhi recovery code yako mahali salama — ukibadilisha simu au browser, utaitumia kurudisha akaunti yako.</p>
+        <dl class="kv">
+          <div><dt>Account ID</dt><dd id="accountId" class="mono break">—</dd></div>
+          <div>
+            <dt>Recovery code</dt>
+            <dd class="code-row">
+              <span id="recoveryCode" class="mono break">—</span>
+              <button id="copyRecovery" class="btn btn-ghost btn-small" type="button">Nakili</button>
+            </dd>
+          </div>
+          <div><dt>Namba iliyounganishwa</dt><dd id="accountPhone">Bado haijaunganishwa</dd></div>
+        </dl>
+      </article>
+
+      <article class="card">
+        <p class="eyebrow dark">Umebadilisha kifaa?</p>
+        <h2>Rudisha akaunti yako</h2>
+        <p class="muted">Weka recovery code yako, au namba uliyokuwa umeiunganisha. Akaunti yako na bot zako zitarudi hapa.</p>
+        <form id="recoverForm" class="form" novalidate>
+          <label>
+            <span>Recovery code</span>
+            <input id="recoverCode" name="recoveryCode" type="text" autocomplete="off" placeholder="Mfano: XBOT-XXXX-XXXX">
+          </label>
+          <div class="or"><span>au</span></div>
+          <label>
+            <span>Namba iliyounganishwa</span>
+            <input id="recoverPhone" name="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="07XX XXX XXX">
+          </label>
+          <button class="btn btn-dark btn-block" type="submit">Rudisha akaunti</button>
+          <p id="recoverMsg" class="form-msg" role="status"></p>
+        </form>
+      </article>
+    </section>
+
+    <!-- CONNECT -->
+    <section id="unganisha" class="card section" data-page="pair" aria-labelledby="connectTitle">
+      <div class="card-head">
+        <div>
+          <p class="eyebrow dark">Hatua ya kwanza</p>
+          <h2 id="connectTitle">Unganisha namba yako</h2>
+          <p class="muted">Weka namba ya WhatsApp unayotaka iwe bot, chagua njia, kisha fuata maelekezo.</p>
+        </div>
+        <span id="connectState" class="pill pill-muted">Tayari</span>
+      </div>
+
+      <form id="connectForm" class="form">
+        <div class="grid grid-2 compact">
+          <label>
+            <span>Namba ya WhatsApp</span>
+            <input id="connectPhone" type="tel" inputmode="tel" autocomplete="tel" placeholder="07XX XXX XXX" required>
+            <small>Tanzania: anza na 07 au 06, au andika +255…</small>
+          </label>
+          <fieldset class="method">
+            <legend>Njia ya kuunganisha</legend>
+            <div class="segmented" role="radiogroup" aria-label="Njia ya kuunganisha">
+              <button type="button" class="seg is-active" data-method="pairing" aria-pressed="true">Pairing code</button>
+              <button type="button" class="seg" data-method="qr" aria-pressed="false">QR code</button>
+            </div>
+          </fieldset>
+        </div>
+        <button id="connectBtn" class="btn btn-dark btn-block" type="submit">Tengeneza code ya kuunganisha</button>
+        <p id="connectMsg" class="form-msg" role="status"></p>
+      </form>
+
+      <div id="pairResult" class="pair-result" hidden>
+        <div id="pairCodeBox" class="pair-box">
+          <span class="label">Pairing code yako</span>
+          <div id="pairCode" class="pair-code mono" aria-live="polite">— — — —</div>
+          <button id="copyPair" class="btn btn-ghost btn-small" type="button">Nakili code</button>
+        </div>
+        <div id="qrBox" class="pair-box" hidden>
+          <span class="label">Scan QR hii kwa WhatsApp</span>
+          <img id="qrImage" class="qr" alt="QR code ya kuunganisha XBOT">
+          <span id="qrHint" class="muted">QR inabadilika baada ya muda — ikikataa, tengeneza nyingine.</span>
+        </div>
+        <ol class="steps">
+          <li>Fungua <strong>WhatsApp</strong> kwenye simu yenye namba hiyo.</li>
+          <li>Nenda <strong>Mipangilio → Vifaa vilivyounganishwa → Unganisha kifaa</strong>.</li>
+          <li id="stepThree">Chagua <strong>Unganisha kwa namba ya simu</strong>, kisha weka pairing code hapo juu.</li>
+          <li>Subiri hapa — ukurasa utaonyesha ukiunganishwa.</li>
+        </ol>
+        <p id="pairStatus" class="form-msg" role="status">Inasubiri uunganishe…</p>
+      </div>
+    </section>
+
+    <!-- MY BOTS -->
+    <section id="bot-zangu" class="section" data-page="bots" aria-labelledby="botsTitle">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow dark">Bot zako</p>
+          <h2 id="botsTitle">Bot / sessions zangu</h2>
+        </div>
+        <button id="refreshBots" class="btn btn-ghost" type="button">Onyesha upya</button>
+      </div>
+      <div id="botsList" class="grid grid-3">
+        <article class="card empty"><p class="muted">Inapakia bot zako…</p></article>
+      </div>
+    </section>
+
+    <!-- BUNDLES + PAY -->
+    <section id="vifurushi" class="section" data-page="bundles" aria-labelledby="bundlesTitle">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow dark">Malipo</p>
+          <h2 id="bundlesTitle">Vifurushi</h2>
+          <p class="muted">Chagua kifurushi cha siku, wiki au mwezi. Bei zinatoka moja kwa moja kwenye mfumo.</p>
+        </div>
+        <button id="refreshBundles" class="btn btn-ghost" type="button">Onyesha upya</button>
+      </div>
+      <div id="bundlesList" class="grid grid-3">
+        <article class="card empty"><p class="muted">Inapakia vifurushi…</p></article>
+      </div>
+
+      <article class="card pay-card" aria-labelledby="payTitle">
+        <div class="grid grid-2">
+          <div>
+            <p class="eyebrow dark">Lipa kwa HarakaPay</p>
+            <h3 id="payTitle">Malipo ya simu — Tanzania</h3>
+            <p class="muted">Weka namba yako ya malipo. Utapokea ujumbe wa kuthibitisha malipo kwenye simu yako — thibitisha kwa PIN yako. Usifunge ukurasa huu mpaka upate ujumbe wa kukamilika.</p>
+            <div class="selected-bundle" id="selectedBundle">Hujachagua kifurushi bado — chagua hapo juu.</div>
+          </div>
+          <form id="payForm" class="form" novalidate>
+            <label>
+              <span>Kifurushi</span>
+              <select id="payBundle" required>
+                <option value="">Chagua kifurushi…</option>
+              </select>
+            </label>
+            <label>
+              <span>Namba ya malipo (Tanzania)</span>
+              <input id="payPhone" type="tel" inputmode="tel" autocomplete="tel" placeholder="07XX XXX XXX" required>
+              <small>M-Pesa, Tigo Pesa, Airtel Money na nyingine zinazokubaliwa na HarakaPay.</small>
+            </label>
+            <button id="payBtn" class="btn btn-dark btn-block" type="submit">Lipa sasa</button>
+            <p id="payMsg" class="form-msg" role="status"></p>
+          </form>
+        </div>
+      </article>
+    </section>
+
+    <!-- REFERRAL -->
+    <section id="rafiki" class="card section" data-page="referral" aria-labelledby="refTitle">
+      <div class="grid grid-2">
+        <div>
+          <p class="eyebrow dark">Alika rafiki</p>
+          <h2 id="refTitle">Shiriki XBOT, pata faida</h2>
+          <p class="muted">Mtumie rafiki yako link hii. Akijiunga na kulipa kupitia link yako, faida yako itaonekana hapa.</p>
+          <div class="code-row link-row">
+            <input id="referralLink" type="text" readonly value="Inaandaa link yako…" aria-label="Link yako ya kualika">
+            <button id="copyReferral" class="btn btn-dark" type="button">Nakili</button>
+          </div>
+          <div class="hero-actions dark-actions">
+            <button id="shareReferral" class="btn btn-ghost" type="button">Shiriki</button>
+            <a id="whatsappShare" class="btn btn-ghost" href="#" target="_blank" rel="noopener">Tuma WhatsApp</a>
+          </div>
+          <p id="refMsg" class="form-msg" role="status"></p>
+        </div>
+        <div class="stats" aria-label="Takwimu za kualika">
+          <div class="stat"><strong id="statInvited">—</strong><span>Wamejiunga</span></div>
+          <div class="stat"><strong id="statPaid">—</strong><span>Wamelipa</span></div>
+          <div class="stat"><strong id="statEarned">—</strong><span>Faida / siku za bure</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ADMIN -->
+    <section id="admin" class="card section admin" data-page="admin" aria-labelledby="adminTitle">
+      <div class="card-head">
+        <div>
+          <p class="eyebrow dark">Admin</p>
+          <h2 id="adminTitle">Paneli ya usimamizi</h2>
+          <p class="muted">Admin key inahifadhiwa kwenye session hii tu (sessionStorage) — ukifunga tab, inaondoka.</p>
+        </div>
+        <a href="/" class="btn btn-ghost btn-small">Funga</a>
+      </div>
+
+      <form id="adminKeyForm" class="form inline-form">
+        <label class="grow">
+          <span>Admin key</span>
+          <input id="adminKey" type="password" autocomplete="off" placeholder="Weka admin key">
+        </label>
+        <button class="btn btn-dark" type="submit">Ingia</button>
+        <button id="adminLogout" class="btn btn-ghost" type="button">Ondoa key</button>
+      </form>
+      <p id="adminMsg" class="form-msg" role="status"></p>
+
+      <div id="adminBody" hidden>
+        <div class="tabs" role="tablist" aria-label="Sehemu za admin">
+          <button type="button" class="tab is-active" data-tab="users" role="tab" aria-selected="true">Watumiaji</button>
+          <button type="button" class="tab" data-tab="sessions" role="tab" aria-selected="false">Sessions</button>
+          <button type="button" class="tab" data-tab="payments" role="tab" aria-selected="false">Malipo</button>
+          <button type="button" class="tab" data-tab="bundles" role="tab" aria-selected="false">Vifurushi</button>
+          <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false">Mipangilio</button>
+          <button type="button" class="tab" data-tab="channels" role="tab" aria-selected="false">Channels</button>
+        </div>
+
+        <div class="admin-toolbar">
+          <input id="adminSearch" type="search" placeholder="Tafuta kwenye jedwali…" aria-label="Tafuta">
+          <button id="adminRefresh" class="btn btn-ghost btn-small" type="button">Onyesha upya</button>
+        </div>
+        <div id="adminTable" class="table-wrap"><p class="muted">Chagua sehemu hapo juu.</p></div>
+
+        <div id="channelsPanel" class="editor" hidden>
+          <h3>WhatsApp Channels — follow + auto-react</h3>
+          <p class="muted">Channel kuu inafuatwa na kila bot kiotomatiki na posts zake zina-reactiwa. Ongeza channel nyingine hapa, kisha bonyeza Follow — sessions zote zilizo live zitazifollow na ku-auto-react.</p>
+          <div id="channelsList" class="channels-list"><p class="muted">Inapakia channels…</p></div>
+          <form id="channelForm" class="form inline-form">
+            <label class="grow"><span>Link ya channel</span>
+              <input id="channelInvite" type="url" placeholder="https://whatsapp.com/channel/…" required></label>
+            <button class="btn btn-dark" type="submit">Ongeza channel</button>
+            <button id="followChannels" class="btn btn-ghost" type="button">Follow kwa sessions zote</button>
+          </form>
+          <p id="channelsMsg" class="form-msg" role="status"></p>
+        </div>
+
+        <div class="grid grid-2 admin-editors">
+          <form id="bundleForm" class="form editor">
+            <h3>Tengeneza / badilisha kifurushi</h3>
+            <label><span>ID (acha wazi kwa kipya)</span><input id="bfId" type="text" autocomplete="off"></label>
+            <label><span>Jina</span><input id="bfName" type="text" placeholder="Mfano: Wiki" required></label>
+            <div class="grid grid-2 compact">
+              <label><span>Aina</span>
+                <select id="bfPeriod">
+                  <option value="day">Siku</option>
+                  <option value="week">Wiki</option>
+                  <option value="month">Mwezi</option>
+                </select>
+              </label>
+              <label><span>Siku</span><input id="bfDays" type="number" min="1" step="1" placeholder="7"></label>
+            </div>
+            <label><span>Bei (TZS)</span><input id="bfPrice" type="number" min="0" step="1" placeholder="5000" required></label>
+            <label><span>Maelezo</span><input id="bfDesc" type="text" placeholder="Maelezo mafupi"></label>
+            <label class="check"><input id="bfActive" type="checkbox" checked> Kifurushi kiwe hai (active)</label>
+            <button class="btn btn-dark btn-block" type="submit">Hifadhi kifurushi</button>
+            <p id="bundleFormMsg" class="form-msg" role="status"></p>
+          </form>
+
+          <form id="settingsForm" class="form editor">
+            <h3>Mipangilio ya mfumo</h3>
+            <p class="muted">Badilisha thamani kisha bonyeza Hifadhi. Mipangilio inayotoka kwenye mfumo ndiyo inayoonekana hapa.</p>
+            <div id="settingsFields" class="form"></div>
+            <button class="btn btn-dark btn-block" type="submit">Hifadhi mipangilio</button>
+            <p id="settingsMsg" class="form-msg" role="status"></p>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- RECEIPT (3D) -->
+    <section id="receipt" class="section" data-page="receipt" aria-labelledby="receiptTitle">
+      <div class="receipt-stage">
+        <div id="receiptCard" class="receipt-card">
+          <div class="receipt-foil" aria-hidden="true"></div>
+          <div class="receipt-head">
+            <img src="/xbot.webp" alt="XBOT" width="54" height="54">
+            <div><p class="eyebrow dark">XBOT · Risiti</p><h2 id="receiptTitle">Malipo yamekamilika</h2></div>
+            <span class="receipt-seal">✓ Verified</span>
+          </div>
+          <div class="receipt-total"><span>Jumla iliyolipwa</span><strong id="receiptAmount">—</strong></div>
+          <dl class="receipt-rows">
+            <div><dt>Kifurushi</dt><dd id="receiptBundle">—</dd></div>
+            <div><dt>Namba iliyolipa</dt><dd id="receiptPhone">—</dd></div>
+            <div><dt>Inaisha</dt><dd id="receiptUntil">—</dd></div>
+            <div><dt>Receipt ID</dt><dd id="receiptId" class="mono break">—</dd></div>
+            <div><dt>Tarehe</dt><dd id="receiptDate">—</dd></div>
+          </dl>
+          <div class="receipt-perf" aria-hidden="true"></div>
+          <p class="muted">Namba yako ya malipo imehifadhiwa kwenye akaunti yako — malipo yajayo yataijaza yenyewe.</p>
+          <div class="hero-actions dark-actions">
+            <a class="btn btn-dark" href="/bots">Angalia bot zangu</a>
+            <a class="btn btn-ghost" href="/pair">Unganisha namba</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <img src="/xbot.webp" alt="" width="34" height="34">
+      <p><strong>XBOT</strong> · xbot.lupinverse.site<br><span class="muted">Unganisha namba yako, endesha bot yako, lipa kwa urahisi.</span></p>
+    </footer>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>
