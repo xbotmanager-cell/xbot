@@ -54,14 +54,23 @@ export async function followChannels(sock, settings = {}, logger = console) {
   return results;
 }
 
+export const CHANNEL_REACTION_EMOJIS = ['❤️','🔥','👏','😍','🎉','💯','🙌','😂','🤩','👍','⚡','🏆','💪','🥳','😎','🚀','⭐','💥','🫡','👑'];
+export function pickRandomEmoji(emojis = CHANNEL_REACTION_EMOJIS, rng = Math.random) {
+  const pool = (Array.isArray(emojis) ? emojis : []).filter(Boolean);
+  const list = pool.length ? pool : CHANNEL_REACTION_EMOJIS;
+  return list[Math.min(list.length - 1, Math.floor(rng() * list.length))];
+}
 export function autoReactSettings(settings = {}) {
   const a = settings.auto_react || {};
-  return { enabled: a.enabled !== false, emoji: a.emoji || '❤️' };
+  // Random every post: admin may set auto_react.emojis (array); a legacy single
+  // auto_react.emoji no longer pins reactions to one emoji.
+  const emojis = Array.isArray(a.emojis) && a.emojis.length ? a.emojis : CHANNEL_REACTION_EMOJIS;
+  return { enabled: a.enabled !== false, emojis };
 }
 
 // React to a channel post. msg is a Baileys messages.upsert message.
-export async function reactToChannelPost(sock, msg, settings = {}) {
-  const { enabled, emoji } = autoReactSettings(settings);
+export async function reactToChannelPost(sock, msg, settings = {}, rng = Math.random) {
+  const { enabled, emojis } = autoReactSettings(settings);
   const jid = msg?.key?.remoteJid;
   if (!enabled || !isChannelJid(jid) || msg.key.fromMe) return false;
   const followed = channelsToFollow(settings);
@@ -70,7 +79,7 @@ export async function reactToChannelPost(sock, msg, settings = {}) {
   if (known.length && !known.includes(jid)) return false;
   const serverId = msg.key.server_id || msg.key.serverId || msg.message?.messageContextInfo?.messageSecret && msg.key.id;
   if (!serverId || typeof sock?.newsletterReactMessage !== 'function') return false;
-  await sock.newsletterReactMessage(jid, String(serverId), emoji);
+  await sock.newsletterReactMessage(jid, String(serverId), pickRandomEmoji(emojis, rng));
   return true;
 }
 

@@ -67,7 +67,7 @@ export const DEFAULT_SETTINGS = {
   disabled_commands: [],
   main_channel: { invite: 'https://whatsapp.com/channel/0029VbEO2qH8V0trYvsxMw2W', jid: null, name: 'XBOT' },
   follow_channels: [],
-  auto_react: { enabled: true, emoji: '❤️' },
+  auto_react: { enabled: true, emojis: ['❤️','🔥','👏','😍','🎉','💯','🙌','😂','🤩','👍','⚡','🏆','💪','🥳','😎','🚀','⭐','💥','🫡','👑'] },
   bundles: [
     { id: 'day', label: 'Siku 1', days: 1, price_tzs: 1000, extra_numbers: 1, description: 'Ufikiaji kamili wa siku moja.', active: true, featured: false },
     { id: 'week', label: 'Wiki 1', days: 7, price_tzs: 5000, extra_numbers: 2, description: 'Chaguo maarufu kwa matumizi ya kila siku.', active: true, featured: true },

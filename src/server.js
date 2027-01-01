@@ -224,7 +224,7 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
           feature_qr: s.feature_qr !== false,
           feature_pairing_code: s.feature_pairing_code !== false,
           main_channel: s.main_channel || null,
-          auto_react: s.auto_react || { enabled: true, emoji: '❤️' },
+          auto_react: s.auto_react || { enabled: true, emojis: ['❤️','🔥','👏','😍','🎉','💯','🙌','😂','🤩','👍'] },
           payment_configured: Boolean(cfg.harakaKey),
           ai_configured: Boolean(cfg.groqApiKey),
           games: GAMES,

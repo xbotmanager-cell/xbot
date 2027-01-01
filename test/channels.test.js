@@ -4,7 +4,7 @@ import { channelsToFollow, followChannels, reactToChannelPost, forwardedFromChan
 
 const settings = { main_channel: { invite: MAIN_CHANNEL_INVITE, jid: null, name: 'XBOT' },
   follow_channels: [{ invite: 'https://whatsapp.com/channel/ABC1234567' }],
-  auto_react: { enabled: true, emoji: '❤️' } };
+  auto_react: { enabled: true } };
 
 test('main channel always first, admin channels included, deduped', () => {
   const list = channelsToFollow(settings);
@@ -26,8 +26,10 @@ test('auto-react on channel posts only', async () => {
   const reactions = [];
   const sock = { newsletterReactMessage: async (...a) => reactions.push(a) };
   const msg = { key: { remoteJid: '1203631@newsletter', server_id: '42', fromMe: false } };
-  assert.equal(await reactToChannelPost(sock, msg, settings), true);
-  assert.deepEqual(reactions[0], ['1203631@newsletter', '42', '❤️']);
+  assert.equal(await reactToChannelPost(sock, msg, settings, () => 0), true);
+  assert.equal(await reactToChannelPost(sock, msg, settings, () => 0.999), true);
+  assert.equal(reactions[0][2], '❤️');
+  assert.notEqual(reactions[1][2], reactions[0][2]); // random, not one emoji
   assert.equal(await reactToChannelPost(sock, { key: { remoteJid: '2557@s.whatsapp.net', server_id: '1' } }, settings), false);
 });
 test('forwarded-from-channel context when jid known', () => {
