@@ -1,6 +1,6 @@
 # XBOT Platform
 
-WhatsApp bot platform: multi-session Baileys bot (326 commands) + pairing website
+WhatsApp bot platform: multi-session Baileys bot (360 commands) + pairing website
 (xbot.lupinverse.site) in Swahili, monochrome xmonitor style.
 
 ## How it works
@@ -35,6 +35,16 @@ WhatsApp bot platform: multi-session Baileys bot (326 commands) + pairing websit
   to its posts. Admin → Channels: add channels, click Follow = all live
   sessions follow + auto-react. Settings: `main_channel`, `follow_channels`,
   `auto_react` in Supabase (defaults in `src/config.js`).
+- Media & downloaders (47 commands): `.vv` view-once reveal, `.tt` TikTok,
+  `.ig` Instagram, `.fb` Facebook, `.twitter` X, `.yt` / `.ytaudio` / `.yts`
+  YouTube, `.play` / `.songdl` / `.spotify` songs, `.videodl` / `.download`
+  any link, `.screenshot` website. Converters: `.toaudio` `.tomp3` `.tovoice`
+  `.tovideo` `.togif` `.tosticker` `.todocument` `.hd`, voice effects `.bass`
+  `.deep` `.nightcore` `.robot` `.squirrel` and more (quote audio).
+  Engine: yt-dlp + ffmpeg (`src/downloaders.js`). ffmpeg ships in
+  node_modules; yt-dlp standalone binary is fetched once from GitHub
+  releases on first download (no Python needed, works on Render).
+  Public links only, 50 MB cap (`max_download_mb` setting), clear errors.
 - Admin panel on website: users, sessions, payments, bundles, trial, referral, settings, channels.
 - Bot replies English, website Swahili. Nothing hardcoded: defaults in
   `src/config.js`, real settings in Supabase `xbot_settings`.

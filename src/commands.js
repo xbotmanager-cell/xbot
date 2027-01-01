@@ -10,6 +10,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withForwardedFromChannel } from './channels.js';
+import {
+  unwrapMessage, findMedia, safeHttpUrl, hostOf, searchYouTube, downloadWithYtDlp,
+  convertMedia, sniffExt, VOICE_EFFECTS, screenshotWebsite, fmtDuration,
+} from './downloaders.js';
 
 const STARTED_AT = Date.now();
 const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: true, antidelete: true };
@@ -203,8 +207,9 @@ async function api(ctx, label, fn) {
 
 // ---------- message / media helpers ----------
 function contextInfo(ctx) {
-  const m = ctx.msg?.message || {};
-  return m.extendedTextMessage?.contextInfo || m.imageMessage?.contextInfo || m.videoMessage?.contextInfo || m.stickerMessage?.contextInfo || {};
+  const m = unwrapMessage(ctx.msg?.message) || {};
+  return m.extendedTextMessage?.contextInfo || m.imageMessage?.contextInfo || m.videoMessage?.contextInfo
+    || m.stickerMessage?.contextInfo || m.audioMessage?.contextInfo || m.documentMessage?.contextInfo || {};
 }
 function quotedOf(ctx) {
   const ci = contextInfo(ctx);
@@ -212,11 +217,7 @@ function quotedOf(ctx) {
   return { message: ci.quotedMessage, id: ci.stanzaId, participant: ci.participant };
 }
 function mediaOf(message) {
-  if (!message) return null;
-  for (const type of ['imageMessage', 'videoMessage', 'stickerMessage', 'audioMessage', 'documentMessage']) {
-    if (message[type]) return { type, data: message[type] };
-  }
-  return null;
+  return findMedia(message);
 }
 async function downloadMedia(ctx, sourceMsg, media) {
   if (typeof ctx.sock.downloadMediaMessage === 'function') return ctx.sock.downloadMediaMessage(sourceMsg, media);
@@ -230,8 +231,8 @@ async function quotedBuffer(ctx, kinds, hint) {
   const media = q ? mediaOf(q.message) : direct;
   if (!media || (kinds && !kinds.includes(media.type))) { await fail(ctx, hint); return null; }
   const sourceMsg = q
-    ? { key: { remoteJid: ctx.jid, id: q.id, participant: q.participant }, message: q.message }
-    : ctx.msg;
+    ? { key: { remoteJid: ctx.jid, id: q.id, participant: q.participant }, message: unwrapMessage(q.message) }
+    : { ...ctx.msg, message: unwrapMessage(ctx.msg?.message) };
   try {
     const buf = await downloadMedia(ctx, sourceMsg, media);
     if (!buf?.length) throw new Error('empty');
@@ -760,6 +761,249 @@ def('Media', 'animequote', 'Get a random anime quote', 'animequote', ctx => api(
   const d = await fetchJson('https://animechan.xyz/api/random');
   return reply(ctx, `"${d.quote}"\n— ${d.character} (${d.anime})`);
 }));
+
+// ---------- Media: view-once, converters, downloaders ----------
+// ctx.downloader / ctx.searchYouTube / ctx.fetchScreenshot are dependency
+// hooks (used by tests); production uses yt-dlp + ffmpeg from downloaders.js.
+const downloaderOf = ctx => ctx.downloader || downloadWithYtDlp;
+const searchOf = ctx => ctx.searchYouTube || searchYouTube;
+const maxDownloadMb = ctx => Number(setting(ctx, 'maxDownloadMb', 50)) || 50;
+const sizeText = buffer => `${(buffer.length / 1048576).toFixed(1)} MB`;
+
+async function quotedMedia(ctx, kinds, hint) {
+  const q = quotedOf(ctx);
+  const media = q ? mediaOf(q.message) : mediaOf(ctx.msg?.message);
+  if (!media || (kinds && !kinds.includes(media.type))) { await fail(ctx, hint); return null; }
+  const buf = await quotedBuffer(ctx, kinds, hint);
+  if (!buf) return null;
+  if (buf.length > 64 * 1024 * 1024) { await fail(ctx, 'That media is too large to convert (max 64 MB).'); return null; }
+  return { buf, media, quoted: q };
+}
+async function convertAndSend(ctx, kinds, hint, outputExt, buildArgs, sendContent) {
+  const got = await quotedMedia(ctx, kinds, hint);
+  if (!got) return;
+  try {
+    const out = await convertMedia(got.buf, outputExt, buildArgs);
+    return send(ctx, sendContent(out, got));
+  } catch (err) { return fail(ctx, err.message); }
+}
+
+def('Media', 'vv', 'Reveal a view-once photo/video (quote it)', 'vv (quote a view-once message)', async ctx => {
+  const got = await quotedMedia(ctx,
+    ['imageMessage', 'videoMessage', 'audioMessage'],
+    'Quote a view-once photo or video, then send this command.');
+  if (!got) return;
+  const from = got.quoted?.participant ? ` · from @${userPart(got.quoted.participant)}` : '';
+  const caption = `👁️ View once revealed${from}`;
+  const mentions = got.quoted?.participant ? [got.quoted.participant] : undefined;
+  if (got.media.type === 'videoMessage') return send(ctx, { video: got.buf, caption, mentions });
+  if (got.media.type === 'audioMessage') return send(ctx, { audio: got.buf, mimetype: 'audio/ogg; codecs=opus', ptt: true });
+  return send(ctx, { image: got.buf, caption, mentions });
+}, ['viewonce', 'reveal', 'rvo']);
+
+const MP3_ARGS = (input, output) => ['-i', input, '-vn', '-codec:a', 'libmp3lame', '-b:a', '128k', output];
+def('Media', 'toaudio', 'Turn a quoted video into audio', 'toaudio (quote a video)', ctx =>
+  convertAndSend(ctx, ['videoMessage', 'documentMessage'], 'Quote a video, then send this command.',
+    'mp3', MP3_ARGS, out => ({ audio: out, mimetype: 'audio/mpeg' })), ['toa']);
+def('Media', 'tomp3', 'Turn quoted video/audio into an MP3 file', 'tomp3 (quote a video or audio)', ctx =>
+  convertAndSend(ctx, ['videoMessage', 'audioMessage', 'documentMessage'], 'Quote a video or audio, then send this command.',
+    'mp3', MP3_ARGS, out => ({ document: out, mimetype: 'audio/mpeg', fileName: 'xbot-audio.mp3' })));
+def('Media', 'tovoice', 'Turn quoted audio into a voice note', 'tovoice (quote audio)', ctx =>
+  convertAndSend(ctx, ['audioMessage', 'videoMessage', 'documentMessage'], 'Quote an audio, then send this command.',
+    'ogg', (input, output) => ['-i', input, '-vn', '-codec:a', 'libopus', '-b:a', '64k', output],
+    out => ({ audio: out, mimetype: 'audio/ogg; codecs=opus', ptt: true })), ['ptt', 'vn']);
+def('Media', 'tovideo', 'Turn a quoted sticker/gif into a video', 'tovideo (quote a sticker or gif)', async ctx => {
+  const got = await quotedMedia(ctx, ['stickerMessage', 'videoMessage', 'imageMessage', 'documentMessage'],
+    'Quote a sticker, gif or image, then send this command.');
+  if (!got) return;
+  const still = got.media.type === 'imageMessage'
+    || (got.media.type === 'stickerMessage' && !got.media.data.isAnimated);
+  const args = still
+    ? (input, output) => ['-loop', '1', '-i', input, '-t', '5', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=25',
+        '-codec:v', 'libx264', '-pix_fmt', 'yuv420p', output]
+    : (input, output) => ['-i', input, '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=25',
+        '-codec:v', 'libx264', '-pix_fmt', 'yuv420p', '-codec:a', 'aac', output];
+  try {
+    const out = await convertMedia(got.buf, 'mp4', args);
+    return send(ctx, { video: out, caption: `Made with ${botName(ctx)}` });
+  } catch (err) { return fail(ctx, err.message); }
+}, ['tov', 'mp4']);
+def('Media', 'togif', 'Turn a quoted video/sticker into a GIF', 'togif (quote a video)', ctx =>
+  convertAndSend(ctx, ['videoMessage', 'stickerMessage', 'documentMessage'], 'Quote a video, then send this command.',
+    'gif', (input, output) => ['-i', input, '-t', '15',
+      '-filter_complex', '[0:v]fps=12,scale=480:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse', output],
+    out => ({ video: out, gifPlayback: true, caption: `Made with ${botName(ctx)}` })));
+def('Media', 'tosticker', 'Turn a quoted image/video into a sticker', 'tosticker (quote an image or video)', async ctx => {
+  const got = await quotedMedia(ctx, ['imageMessage', 'videoMessage', 'documentMessage'],
+    'Quote an image or video, then send this command.');
+  if (!got) return;
+  if (got.media.type === 'imageMessage') return send(ctx, { sticker: await toStickerBuffer(got.buf) });
+  try {
+    const out = await convertMedia(got.buf, 'webp', (input, output) => ['-i', input, '-t', '10',
+      '-vf', 'fps=15,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
+      '-codec:v', 'libwebp', '-loop', '0', '-quality', '70', '-an', output]);
+    return send(ctx, { sticker: out });
+  } catch (err) { return fail(ctx, err.message); }
+});
+def('Media', 'todocument', 'Send quoted media as a document file', 'todocument (quote media)', async ctx => {
+  const got = await quotedMedia(ctx, null, 'Quote a photo, video or audio, then send this command.');
+  if (!got) return;
+  const ext = sniffExt(got.buf);
+  const mimes = { mp4: 'video/mp4', mp3: 'audio/mpeg', ogg: 'audio/ogg', jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif' };
+  return send(ctx, { document: got.buf, mimetype: mimes[ext] || 'application/octet-stream', fileName: `xbot-media.${ext}` });
+}, ['todoc']);
+def('Media', 'hd', 'Enhance a quoted image (upscale + sharpen)', 'hd (quote an image)', async ctx => {
+  const got = await quotedMedia(ctx, ['imageMessage'], 'Quote an image, then send this command.');
+  if (!got) return;
+  try {
+    const sharp = (await import('sharp')).default;
+    const meta = await sharp(got.buf).metadata();
+    const width = Math.min((meta.width || 512) * 2, 2048);
+    const out = await sharp(got.buf).resize({ width }).sharpen().jpeg({ quality: 92 }).toBuffer();
+    return send(ctx, { image: out, caption: `HD · ${width}px · ${botName(ctx)}` });
+  } catch { return fail(ctx, 'Could not enhance that image.'); }
+}, ['enhance']);
+
+// Voice effects: quote an audio/voice note (ffmpeg filters, real output).
+for (const [name, filter] of Object.entries(VOICE_EFFECTS)) {
+  const aliases = name === 'squirrel' ? ['tupai', 'chipmunk'] : name === 'audioreverse' ? ['rev'] : [];
+  def('Media', name, `Voice effect: ${name.replace('audio', '')} (quote audio)`, `${name} (quote audio)`, ctx =>
+    convertAndSend(ctx, ['audioMessage', 'videoMessage', 'documentMessage'], 'Quote an audio or voice note, then send this command.',
+      'mp3', (input, output) => ['-i', input, '-vn', '-af', filter, '-codec:a', 'libmp3lame', '-b:a', '128k', output],
+      out => ({ audio: out, mimetype: 'audio/mpeg' })), aliases);
+}
+
+// ---------- downloaders (yt-dlp: TikTok, Instagram, Facebook, X, YouTube…) ----------
+async function sendDownload(ctx, target, { audioOnly = false } = {}) {
+  await reply(ctx, audioOnly ? '⏳ Downloading audio…' : '⏳ Downloading…');
+  try {
+    const got = await downloaderOf(ctx)(target, { audioOnly, maxMb: maxDownloadMb(ctx) });
+    const caption = `🎬 ${got.title}\n📦 ${sizeText(got.buffer)} · ${botName(ctx)}`;
+    if (audioOnly) {
+      return send(ctx, { audio: got.buffer, mimetype: 'audio/mpeg', fileName: `${got.title}.mp3` });
+    }
+    return send(ctx, { video: got.buffer, caption });
+  } catch (err) { return fail(ctx, err.message || 'Download failed.'); }
+}
+function platformDownloader(name, label, hosts, aliases) {
+  def('Media', name, `Download a ${label} video`, `${name} <${label} link>`, async ctx => {
+    const url = safeHttpUrl(ctx.argText);
+    if (!url) return usage(ctx, `${name} <${label} link>`);
+    if (!hosts.some(h => hostOf(url) === h || hostOf(url).endsWith(`.${h}`))) {
+      return fail(ctx, `That is not a ${label} link. Send a ${label} link, or use ${prefixOf(ctx)}download <link>.`);
+    }
+    return sendDownload(ctx, url);
+  }, aliases);
+}
+platformDownloader('tt', 'TikTok', ['tiktok.com', 'vt.tiktok.com', 'vm.tiktok.com'], ['tiktok', 'ttdl']);
+platformDownloader('ig', 'Instagram', ['instagram.com'], ['instagram', 'igdl', 'reel']);
+platformDownloader('fb', 'Facebook', ['facebook.com', 'fb.watch', 'fb.com'], ['facebook', 'fbdl']);
+platformDownloader('twitter', 'X/Twitter', ['twitter.com', 'x.com'], ['x', 'tw', 'xdl']);
+
+async function pickSearchResult(ctx, query, maxSeconds) {
+  const results = await searchOf(ctx)(query, 10);
+  // Skip live streams (no duration) and long mixes when a normal track exists.
+  return results.find(r => r.duration && r.duration <= maxSeconds)
+    || results.find(r => r.duration) || results[0] || null;
+}
+async function audioByQueryOrUrl(ctx, usageText) {
+  if (!ctx.argText) return usage(ctx, usageText);
+  const url = safeHttpUrl(ctx.argText);
+  if (url) return sendDownload(ctx, url, { audioOnly: true });
+  await reply(ctx, `🔎 Searching: ${ctx.argText}`);
+  try {
+    const hit = await pickSearchResult(ctx, ctx.argText, 900);
+    if (!hit) return fail(ctx, 'No song found for that search.');
+    return sendDownload(ctx, hit.url, { audioOnly: true });
+  } catch (err) { return fail(ctx, err.message || 'Search failed. Try again.'); }
+}
+def('Media', 'yt', 'Download a YouTube video (link or search)', 'yt <youtube link or search>', async ctx => {
+  if (!ctx.argText) return usage(ctx, 'yt <youtube link or search>');
+  const url = safeHttpUrl(ctx.argText);
+  if (url) return sendDownload(ctx, url);
+  await reply(ctx, `🔎 Searching: ${ctx.argText}`);
+  try {
+    const hit = await pickSearchResult(ctx, ctx.argText, 1800);
+    if (!hit) return fail(ctx, 'No video found for that search.');
+    return sendDownload(ctx, hit.url);
+  } catch (err) { return fail(ctx, err.message || 'Search failed. Try again.'); }
+}, ['youtube', 'ytdl', 'ytmp4']);
+def('Media', 'ytaudio', 'Download YouTube audio as MP3', 'ytaudio <youtube link or search>', ctx =>
+  audioByQueryOrUrl(ctx, 'ytaudio <youtube link or search>'), ['ytmp3']);
+def('Media', 'play', 'Play/download a song by name or link', 'play <song name or link>', ctx =>
+  audioByQueryOrUrl(ctx, 'play <song name or link>'));
+def('Media', 'songdl', 'Download a song as MP3 by name or link', 'songdl <song name or link>', ctx =>
+  audioByQueryOrUrl(ctx, 'songdl <song name or link>'), ['mp3dl', 'music']);
+def('Media', 'videodl', 'Download a video by link or search', 'videodl <link or search>', async ctx => {
+  if (!ctx.argText) return usage(ctx, 'videodl <link or search>');
+  const url = safeHttpUrl(ctx.argText);
+  if (url) return sendDownload(ctx, url);
+  await reply(ctx, `🔎 Searching: ${ctx.argText}`);
+  try {
+    const hit = await pickSearchResult(ctx, ctx.argText, 1800);
+    if (!hit) return fail(ctx, 'No video found for that search.');
+    return sendDownload(ctx, hit.url);
+  } catch (err) { return fail(ctx, err.message || 'Search failed. Try again.'); }
+}, ['video', 'vid']);
+def('Media', 'download', 'Download video from any supported link', 'download <link>', async ctx => {
+  const url = safeHttpUrl(ctx.argText);
+  if (!url) return usage(ctx, 'download <link>');
+  return sendDownload(ctx, url);
+}, ['dl', 'downloader']);
+def('Media', 'yts', 'Search YouTube and pick a video', 'yts <search>', async ctx => {
+  if (!ctx.argText) return usage(ctx, 'yts <search>');
+  await reply(ctx, `🔎 Searching YouTube: ${ctx.argText}`);
+  let results;
+  try { results = await searchOf(ctx)(ctx.argText, 5); }
+  catch (err) { return fail(ctx, err.message || 'YouTube search failed. Try again.'); }
+  if (!results.length) return fail(ctx, 'No results found.');
+  const p = prefixOf(ctx);
+  const lines = results.map((r, i) =>
+    `${i + 1}. ${r.title}${r.duration ? ` (${fmtDuration(r.duration)})` : ''}\n   ${p}yt ${r.url}`);
+  const text = box('YouTube Search', lines);
+  if (!buttonsEnabled(ctx)) return reply(ctx, text);
+  try {
+    return await sendRaw(ctx, { list: {
+      title: 'YouTube Search', body: text, footer: botName(ctx), buttonText: '▶️ Choose video',
+      sections: [{ title: 'Results', rows: results.map(r => ({
+        id: buttonIdForCommand(`yt ${r.url}`),
+        title: r.title.slice(0, 60),
+        description: [r.uploader, r.duration ? fmtDuration(r.duration) : ''].filter(Boolean).join(' · '),
+      })) }],
+    } });
+  } catch { return reply(ctx, text); }
+}, ['ytsearch', 'youtubesearch']);
+def('Media', 'spotify', 'Download a Spotify track (link or song name)', 'spotify <spotify link or song name>', async ctx => {
+  if (!ctx.argText) return usage(ctx, 'spotify <spotify link or song name>');
+  const url = safeHttpUrl(ctx.argText);
+  if (url && hostOf(url).endsWith('spotify.com')) {
+    // Spotify audio itself is DRM-locked: read the track title via oEmbed,
+    // then fetch the matching audio. Caption stays honest about the source.
+    let title = '';
+    try {
+      const data = await fetchJson(`https://open.spotify.com/oembed?url=${encodeURIComponent(url)}`);
+      title = data.title || '';
+    } catch { /* fall through to the clear error below */ }
+    if (!title) return fail(ctx, 'Could not read that Spotify track. Send a public track link.');
+    await reply(ctx, `🎵 Spotify: ${title}`);
+    try {
+      const hit = await pickSearchResult(ctx, title, 900);
+      if (!hit) return fail(ctx, 'No matching audio found for that track.');
+      return sendDownload(ctx, hit.url, { audioOnly: true });
+    } catch (err) { return fail(ctx, err.message || 'Search failed. Try again.'); }
+  }
+  return audioByQueryOrUrl(ctx, 'spotify <spotify link or song name>');
+}, ['spotifydl', 'sp']);
+def('Media', 'screenshot', 'Screenshot a website', 'screenshot <website link>', async ctx => {
+  const raw = (ctx.argText || '').trim();
+  const url = safeHttpUrl(raw) || (raw && !/\s/.test(raw) ? safeHttpUrl(`https://${raw}`) : null);
+  if (!url) return usage(ctx, 'screenshot <website link>');
+  await reply(ctx, `📸 Capturing ${hostOf(url)}…`);
+  try {
+    const buffer = ctx.fetchScreenshot ? await ctx.fetchScreenshot(url) : await screenshotWebsite(url);
+    return send(ctx, { image: buffer, caption: `📸 ${url}` });
+  } catch (err) { return fail(ctx, err.message || 'Screenshot failed.'); }
+}, ['ss', 'ssweb', 'webshot']);
 
 // ---------- Fun & Games ----------
 const JOKES = [
