@@ -99,7 +99,7 @@ WhatsApp bot platform: multi-session Baileys bot (1004 commands) + pairing websi
   exactly as before.
 
 ## Setup
-1. Run `sql/001_xbot_schema.sql` in bot Supabase project SQL Editor (existing DB: also `sql/002_paid_number.sql`, `sql/003_processed_messages.sql`, `sql/004_multi_service.sql`, `sql/005_used_numbers.sql`).
+1. Run `sql/001_xbot_schema.sql` in bot Supabase project SQL Editor (existing DB: also `sql/002_paid_number.sql`, `sql/003_processed_messages.sql`, `sql/004_multi_service.sql`, `sql/005_used_numbers.sql`, `sql/006_automation.sql`, `sql/007_smart_features.sql`).
 2. Env (important only):
 ```
 SUPABASE_URL=https://plauirucfbipbzngeshc.supabase.co
@@ -110,3 +110,15 @@ ADMIN_KEY=
 PORT=3000
 ```
 3. Build `npm install`, Start `npm start`.
+
+## Smart commands (1029 total)
+- AI: `.imagine` (Pollinations image), `.voiceai` (quote voice -> Groq Whisper
+  -> AI -> voice reply), `.translatevoice <lang>`, `.memorychat`, `.aimemory show|forget`
+- Media/tools: `.savestatus [number]`, `.ocr`, `.removebg`, `.stickerpack`,
+  `.makepdf`, `.qrmenu`, `.convertfile <format>`
+- Group: `.checklink`, `.pollmaker <template> <question>`, `.groupstats`,
+  `.bugmenu` (anti-bug protection menu only)
+- Shop/birthdays: `.shop` (bundles, buy with `.pay`), `.rpgshop` (RPG items),
+  `.addbirthday <name> <DD/MM>`, `.birthdays`, `.delbirthday`
+- Search/sports: `.livescore [team]` (ESPN), `.moviesearch`, `.lyrics` (lyrics.ovh + LRCLIB)
+- Channel: `.channelschedule 18:30 <text>` (owner), `.channelposts`, `.cancelchannelpost <id>`

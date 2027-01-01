@@ -179,11 +179,11 @@ ${lines.map((l, i) => `<text x="${w / 2}" y="${startY + 160 + i * 84}" font-fami
     await rpgSave(ctx, all);
     return reply(ctx, `❤️ Healed.\n${rpgLine(p)}`);
   });
-  def('RPG', 'shop', 'RPG shop items and prices', 'shop', ctx =>
+  def('RPG', 'rpgshop', 'RPG shop items and prices', 'rpgshop', ctx =>
     reply(ctx, treeBox('🛒 RPG SHOP', SHOP.map(i => `𖣘 ➤ .buyitem ${i.id} — ${i.name} · ${i.price} gold`))));
   def('RPG', 'buyitem', 'Buy an RPG item', 'buyitem <item>', async ctx => {
     const item = SHOP.find(i => i.id === txt(ctx).toLowerCase());
-    if (!item) return usage(ctx, 'buyitem <item>  e.g. buyitem sword  (see .shop)');
+    if (!item) return usage(ctx, 'buyitem <item>  e.g. buyitem sword  (see .rpgshop)');
     const all = rpgAll(ctx); const p = rpgMe(ctx, all);
     if (p.gold < item.price) return fail(ctx, `${item.name} costs ${item.price} gold. You have ${p.gold}.`);
     p.gold -= item.price; p.inventory.push(item.id);
@@ -205,7 +205,7 @@ ${lines.map((l, i) => `<text x="${w / 2}" y="${startY + 160 + i * 84}" font-fami
     const all = rpgAll(ctx); const p = rpgMe(ctx, all);
     return reply(ctx, p.inventory.length
       ? treeBox('🎒 INVENTORY', p.inventory.map(id => `𖣘 ➤ ${SHOP.find(i => i.id === id)?.name || id}`))
-      : '🎒 Your inventory is empty. Visit .shop');
+      : '🎒 Your inventory is empty. Visit .rpgshop');
   });
   def('RPG', 'bank', 'Show RPG bank balance', 'bank', async ctx => {
     const all = rpgAll(ctx); const p = rpgMe(ctx, all);
@@ -1006,9 +1006,17 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
     const [artist, title] = txt(ctx).split('-').map(s => (s || '').trim());
     if (!artist || !title) return usage(ctx, 'lyrics Eminem - Lose Yourself');
     return api(ctx, 'lyrics', async () => {
-      const d = await fetchJson(`https://api.lyrics.ovh/v1/${enc(artist)}/${enc(title)}`);
-      if (!d.lyrics) return fail(ctx, 'Lyrics not found.');
-      return reply(ctx, `🎵 ${artist} — ${title}\n\n${d.lyrics.slice(0, 3500)}`);
+      let lyrics = null;
+      try {
+        const d = await fetchJson(`https://api.lyrics.ovh/v1/${enc(artist)}/${enc(title)}`);
+        lyrics = d.lyrics || null;
+      } catch { /* fall through to LRCLIB */ }
+      if (!lyrics) {
+        const hits = await fetchJson(`https://lrclib.net/api/search?track_name=${enc(title)}&artist_name=${enc(artist)}`);
+        lyrics = (hits || []).find(x => x.plainLyrics)?.plainLyrics || null;
+      }
+      if (!lyrics) return fail(ctx, 'Lyrics not found.');
+      return reply(ctx, `🎵 ${artist} — ${title}\n\n${lyrics.slice(0, 3500)}`);
     });
   });
   def('Search & Info', 'movieinfo', 'Movie info from Wikipedia/OMDb-style search', 'movieinfo <title>', ctx => {

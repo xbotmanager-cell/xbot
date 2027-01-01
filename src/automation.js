@@ -479,6 +479,56 @@ export async function runDueJobs({ live, settings, store, logger = console, now 
     if (changed && store?.setSetting) await store.setSetting(key, remaining).catch(() => {});
     else if (changed) settings[key] = remaining;
   }
+  // Scheduled channel posts (owner): send to the channel JID when due.
+  const channelJobs = Array.isArray(settings.channel_posts) ? settings.channel_posts : [];
+  if (channelJobs.length) {
+    const remaining = [];
+    let changed = false;
+    for (const job of channelJobs) {
+      const entry = live.get(job.session_id)
+        || [...live.values()].find(e => e.status === 'connected');
+      if (Number(job.at) > now || !entry || entry.status !== 'connected') { remaining.push(job); continue; }
+      try {
+        await entry.sock.sendMessage(job.channel_jid, { text: job.text });
+        sent++; changed = true;
+        recordAnalytics('channel_posts_sent');
+      } catch (e) {
+        logger.error?.('channel post', e.message);
+        job.retries = (job.retries || 0) + 1;
+        if (job.retries < 3) remaining.push(job); else changed = true;
+      }
+    }
+    if (changed && store?.setSetting) await store.setSetting('channel_posts', remaining).catch(() => {});
+    else if (changed) settings.channel_posts = remaining;
+  }
+  // Birthday reminders: once per person per year, on the day (Dar es Salaam).
+  const birthdays = Array.isArray(settings.birthdays) ? settings.birthdays : [];
+  if (birthdays.length) {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: settings.timezone || 'Africa/Dar_es_Salaam',
+      day: 'numeric', month: 'numeric', year: 'numeric',
+    }).formatToParts(new Date(now));
+    const get = t => Number(parts.find(x => x.type === t)?.value);
+    const [day, month, year] = [get('day'), get('month'), get('year')];
+    let changed = false;
+    for (const b of birthdays) {
+      if (b.day !== day || b.month !== month || b.last_sent_year === year) continue;
+      const entry = live.get(b.session_id)
+        || [...live.values()].find(e => e.status === 'connected');
+      if (!entry || entry.status !== 'connected') continue;
+      try {
+        const age = b.year ? ` Anatimiza miaka ${year - b.year}.` : '';
+        await entry.sock.sendMessage(b.jid, withForwardedFromChannel(settings, {
+          text: `🎂🎉 Happy Birthday *${b.name}*!${age} Hongera sana, tunakutakia siku njema! 🎁`,
+        }));
+        b.last_sent_year = year;
+        sent++; changed = true;
+        recordAnalytics('birthday_reminders_sent');
+      } catch (e) { logger.error?.('birthday', e.message); }
+    }
+    if (changed && store?.setSetting) await store.setSetting('birthdays', birthdays).catch(() => {});
+    else if (changed) settings.birthdays = birthdays;
+  }
   return sent;
 }
 

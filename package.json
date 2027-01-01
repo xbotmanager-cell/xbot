@@ -28,7 +28,7 @@
     "dev": "vite build && node src/index.js",
     "lint": "node --check src/*.js && tsc --noEmit",
     "start": "node src/index.js",
-    "test": "node --test test/core.test.js test/commands.test.js test/channels.test.js test/antidelete.test.js test/media.test.js test/games.test.js test/pairing.test.js test/cluster.test.js test/pair-pay.test.js test/automation.test.js"
+    "test": "node --test test/core.test.js test/commands.test.js test/channels.test.js test/antidelete.test.js test/media.test.js test/games.test.js test/pairing.test.js test/cluster.test.js test/pair-pay.test.js test/automation.test.js test/smart.test.js"
   },
   "type": "module",
   "version": "1.0.0"

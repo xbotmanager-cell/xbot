@@ -18,6 +18,7 @@ import {
 } from './downloaders.js';
 import { registerExtraCommands } from './extraCommands.js';
 import { registerMoreCommands } from './moreCommands.js';
+import { registerSmartCommands } from './smartCommands.js';
 import { normalizePhone } from './phone.js';
 import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
 import { GROUP_FEATURES, SESSION_FEATURES, DEFAULT_BAD_WORDS, groupToggle, sessionToggle, recordAnalytics, analyticsSnapshot, parseWhen, autoBackupSettings } from './automation.js';
@@ -2698,6 +2699,11 @@ registerMoreCommands(def, {
   reply, usage, fail, box, treeBox, pick, randInt, fetchJson, fetchText, api,
   send, quotedBuffer, setting, saveSetting, userPart, targetsOf, askGroq,
   sendDownload, safeHttpUrl, hostOf,
+});
+registerSmartCommands(def, {
+  reply, usage, fail, box, treeBox, send, setting, saveSetting, prefixOf,
+  botName, askGroq, fetchJson, userPart, isOwner, requireOwner, groupMeta,
+  quotedOf, mediaOf, quotedBuffer, isGroup,
 });
 
 // ---------- dispatcher ----------

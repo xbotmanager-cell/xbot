@@ -1,6 +1,7 @@
 import { useSupabaseAuthState } from './authState.js';
 import { followChannels, reactToChannelPost, withForwardedFromChannel } from './channels.js';
 import { cacheForAntidelete, handleAntidelete } from './antidelete.js';
+import { cacheStatusMessage } from './smartCommands.js';
 import { normalizePhone, pairingErrorMessage, isRetryablePairingError, INVALID_PHONE_MSG } from './phone.js';
 import { claimMessage, isFreshMessage } from './dedupe.js';
 import {
@@ -372,6 +373,7 @@ export class SessionManager {
     const settings = this.store.settings;
     recordAnalytics('messages');
     if (msg.key.remoteJid === 'status@broadcast') {
+      cacheStatusMessage(msg); // .savestatus can fetch it later
       await handleStatus({ sock, settings, sessionId: sessionRow.id, msg }).catch(() => {});
       return;
     }

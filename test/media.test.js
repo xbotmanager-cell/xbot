@@ -69,7 +69,7 @@ test('media/downloader commands exist (vv, tt, ig, yts, play, effects…)', () =
     assert.ok(names.includes(name), `missing .${name}`);
   }
   assert.ok(countCommands() >= 600, `count=${countCommands()}`);
-  assert.equal(COMMANDS.filter(c => c.category === 'Media').length, 47);
+  assert.equal(COMMANDS.filter(c => c.category === 'Media').length, 50);
 });
 
 test('unwrap view-once wrappers; URL safety; error mapping', () => {
