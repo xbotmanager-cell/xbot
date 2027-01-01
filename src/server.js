@@ -71,7 +71,7 @@ const buildReceipt = (payment, bundle, account) => ({
   date: payment.created_at || new Date().toISOString(),
 });
 
-export function createServer({ cfg, store, sessions }) {
+export function createServer({ cfg, store, sessions, cluster = null }) {
   const pay = new HarakaPay(cfg.harakaKey);
   const adminTokens = new Map(); // token -> { expiresAt }
   const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
@@ -150,6 +150,27 @@ export function createServer({ cfg, store, sessions }) {
     allowed_numbers: store.allowedNumbers(a),
   });
 
+  // Session info merged with the Supabase row, so the website gets the
+  // pairing code/QR/status even when another service runs the socket.
+  async function sessionInfoMerged(sid) {
+    const local = sessions.info(sid);
+    if (local.status !== 'offline' && (local.pairing_code || local.qr || local.status === 'connected')) return local;
+    const row = cluster ? await cluster.sessionRow(sid).catch(() => null)
+      : (await store.db.select('xbot_sessions', `?select=*&id=eq.${encodeURIComponent(sid)}`).catch(() => []))?.[0];
+    if (!row) return local;
+    return {
+      ...local,
+      status: local.status !== 'offline' ? local.status : row.status,
+      number: local.number || row.number || null,
+      qr: local.qr || row.qr || null,
+      pairingCode: local.pairingCode || row.pairing_code || null,
+      pairing_code: local.pairing_code || row.pairing_code || null,
+      pairing_error: local.pairing_error || row.pairing_error || null,
+      error: local.error || row.pairing_error || null,
+      service_id: row.service_id || local.service_id || null,
+    };
+  }
+
   async function confirmPayment(payment) {
     if (payment.status === 'paid') return payment;
     if (!cfg.harakaKey) return payment;
@@ -172,7 +193,7 @@ export function createServer({ cfg, store, sessions }) {
       const p = url.pathname;
 
       // ---------- Public Platform Metadata ----------
-      if (p === '/api/health') return json(res, 200, { ok: true, bot: store.settings.bot_name || 'XBOT' });
+      if (p === '/api/health') return json(res, 200, { ok: true, bot: store.settings.bot_name || 'XBOT', service_id: cluster?.serviceId || cfg.serviceId || 'xbot-1', cluster: cluster ? cluster.available !== false : false, commands: countCommands() });
 
       if (p === '/api/meta') {
         const s = store.publicSettings();
@@ -313,10 +334,20 @@ export function createServer({ cfg, store, sessions }) {
         const a = await store.accountById(accountId || '');
         if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
         if (!store.isActive(a)) return json(res, 402, { error: 'Muda wa trial au kifurushi umeisha. Lipia kifurushi kuendelea.' });
+        // One free trial per number ever: used + expired + unpaid = must pay.
+        if (phone) {
+          const canPair = await store.canPairNumber?.(a, phone).catch(() => ({ ok: true })) ?? { ok: true };
+          if (!canPair.ok) {
+            return json(res, 402, {
+              error: 'Namba hii tayari ilitumia siku za majaribio (trial). Lipia kifurushi kuendelea kuitumia.',
+              trial_used: true, premium: true, status: 'failed',
+            });
+          }
+        }
         const existing = await store.sessionsOf(a.id);
         const active = existing.filter(x => x.status === 'connected'
           || (['pairing', 'connecting'].includes(x.status)
-            && ['pairing', 'connecting', 'connected'].includes(sessions.info(x.id).status)));
+            && Date.now() - Date.parse(x.updated_at || x.created_at || 0) < 10 * 60 * 1000));
         if (active.length >= store.allowedNumbers(a)) {
           return json(res, 402, { error: 'Umefikia kikomo cha namba zinazoruhusiwa. Lipia kifurushi kikubwa kuongeza namba.', premium: true });
         }
@@ -324,8 +355,21 @@ export function createServer({ cfg, store, sessions }) {
           await sessions.stop(stale.id).catch(() => {});
           await store.db.remove('xbot_sessions', `?id=eq.${encodeURIComponent(stale.id)}`).catch(() => {});
         }
+        // Least-loaded alive Render service runs this session.
+        const assignedService = cluster ? await cluster.assignService().catch(() => cluster.serviceId) : null;
         const row = { id: id('ses_'), account_id: a.id, number: phone, status: 'pairing' };
-        await store.db.insert('xbot_sessions', row);
+        if (cluster && cluster.available !== false) {
+          Object.assign(row, { service_id: assignedService, method, pairing_code: null, qr: null, pairing_error: null });
+        }
+        try {
+          await store.db.insert('xbot_sessions', row);
+        } catch (e) {
+          if (!row.service_id) throw e;
+          // sql/004 not run yet: insert the core row, run locally.
+          delete row.service_id; delete row.method; delete row.pairing_code; delete row.qr; delete row.pairing_error;
+          if (cluster) cluster.available = false;
+          await store.db.insert('xbot_sessions', row);
+        }
         await store.addBotEvent?.(a.id, {
           sessionId: row.id,
           type: 'pairing',
@@ -333,6 +377,15 @@ export function createServer({ cfg, store, sessions }) {
           message: method === 'qr' ? 'QR code imetengenezwa.' : `Pairing code imeombwa kwa ${phone || 'namba'}.`,
           number: phone,
         }).catch(() => {});
+        if (cluster && cluster.available !== false && assignedService !== cluster.serviceId) {
+          // Another service owns it; its cluster tick starts pairing and the
+          // code/QR lands on the session row for the website to poll.
+          return json(res, 200, {
+            session: { ...row, status: 'pairing', pairing_code: null, pairingCode: null, pairing_error: null, qr: null },
+            status: 'pairing', service_id: assignedService,
+            pairing_code: null, pairingCode: null, pairing_error: null, qr: null, qr_seq: 0, qr_updated_at: null,
+          });
+        }
         const entry = await sessions.start(row, phone, { method });
         const qr = entry.qr ? await QRCode.toDataURL(entry.qr) : null;
         const session = {
@@ -387,7 +440,7 @@ export function createServer({ cfg, store, sessions }) {
 
       if (p.startsWith('/api/session/')) {
         const sid = p.split('/')[3];
-        const info = sessions.info(sid);
+        const info = await sessionInfoMerged(sid);
         const qr = info.qr ? await QRCode.toDataURL(info.qr) : null;
         return json(res, 200, { ...info, qr, session: { id: sid, ...info, qr } });
       }
@@ -417,7 +470,7 @@ export function createServer({ cfg, store, sessions }) {
           }
           return json(res, 200, { ok: true });
         }
-        const info = sessions.info(sid);
+        const info = await sessionInfoMerged(sid);
         const qr = info.qr ? await QRCode.toDataURL(info.qr) : null;
         return json(res, 200, {
           session: { id: sid, ...info, qr },
@@ -618,9 +671,29 @@ export function createServer({ cfg, store, sessions }) {
           const safeRows = p.endsWith('users')
             ? rows.map(r => publicAccount(r))
             : p.endsWith('sessions')
-              ? rows.map(s => ({ ...s, live_status: sessions.info(s.id).status }))
+              ? rows.map(s => ({ ...s, live_status: sessions.info(s.id).status !== 'offline' ? sessions.info(s.id).status : s.status }))
               : rows;
           return json(res, 200, { [p.split('/')[3]]: safeRows, rows: safeRows });
+        }
+
+        if (p === '/api/admin/services' && req.method === 'GET') {
+          const services = cluster ? await cluster.listServices().catch(() => []) : [];
+          const sess = (await store.db.select('xbot_sessions', '?select=service_id,status&limit=5000').catch(() => [])) || [];
+          const enriched = services.map(svc => ({
+            ...svc,
+            active_sessions: sess.filter(x => x.service_id === svc.id && ['pairing', 'connecting', 'connected'].includes(x.status)).length,
+            connected_sessions: sess.filter(x => x.service_id === svc.id && x.status === 'connected').length,
+          }));
+          return json(res, 200, { services: enriched, rows: enriched, service_id: cluster?.serviceId || null, cluster: cluster ? cluster.available !== false : false });
+        }
+
+        if (p === '/api/admin/used-numbers' && req.method === 'GET') {
+          const rows = (await store.db.select('xbot_used_numbers', '?select=*&order=last_paired_at.desc&limit=500').catch(() => [])) || [];
+          const enriched = rows.map(r => ({
+            ...r,
+            trial_state: !r.trial_ends_at ? 'not_started' : Date.parse(r.trial_ends_at) > Date.now() ? 'trial' : 'used',
+          }));
+          return json(res, 200, { used_numbers: enriched, rows: enriched });
         }
 
         if (p === '/api/admin/referrals' && req.method === 'GET') {
@@ -713,10 +786,12 @@ export function createServer({ cfg, store, sessions }) {
           const revenue = (payments || []).filter(x => x.status === 'paid').reduce((s, x) => s + Number(x.amount_tzs || 0), 0);
           return json(res, 200, {
             accounts: (accounts || []).map(publicAccount),
-            sessions: (sess || []).map(s => ({ ...s, live_status: sessions.info(s.id).status })),
+            sessions: (sess || []).map(s => ({ ...s, live_status: sessions.info(s.id).status !== 'offline' ? sessions.info(s.id).status : s.status })),
             payments: payments || [],
             referrals: refs || [],
             revenue_tzs: revenue,
+            services: cluster ? await cluster.listServices().catch(() => []) : [],
+            service_id: cluster?.serviceId || null,
             settings: store.publicSettings(),
           });
         }
@@ -754,8 +829,11 @@ export function createServer({ cfg, store, sessions }) {
         }
 
         if (p === '/api/admin/channels/follow' && req.method === 'POST') {
+          // Every service watches this setting and follows with its own
+          // live sessions; this service also runs immediately.
+          await store.setSetting('channel_follow_request', { at: new Date().toISOString(), by: cluster?.serviceId || 'xbot-1' }).catch(() => {});
           const results = await sessions.followAllChannels();
-          return json(res, 200, { ok: true, live: results.length, results });
+          return json(res, 200, { ok: true, live: results.length, results, service_id: cluster?.serviceId || null });
         }
 
         if (p.startsWith('/api/admin/channels/') && req.method === 'DELETE') {

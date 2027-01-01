@@ -32,6 +32,7 @@ export interface BotSession {
   account_id: string;
   number: string | null;
   status: string;
+  service_id?: string | null;
   created_at?: string;
   updated_at?: string;
   live?: LiveSessionInfo;
@@ -205,11 +206,25 @@ export interface AdminReferralRow {
   created_at: string | null;
 }
 
+export interface AdminService {
+  id: string;
+  status?: string;
+  capacity?: number;
+  session_count?: number;
+  active_sessions?: number;
+  connected_sessions?: number;
+  last_heartbeat_at?: string;
+  alive?: boolean;
+  self?: boolean;
+}
+
 export interface AdminOverview {
   accounts: Account[];
   sessions: BotSession[];
   payments: PaymentRecord[];
   referrals: AdminReferralRow[];
   revenue_tzs: number;
+  services?: AdminService[];
+  service_id?: string | null;
   settings: Record<string, unknown>;
 }

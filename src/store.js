@@ -84,10 +84,94 @@ export class Store {
     const st = this.trialState(account);
     return st === 'paid' || st === 'trial' || st === 'not_started';
   }
+  isPaid(account) {
+    return Boolean(account?.paid_until && Date.parse(account.paid_until) > Date.now());
+  }
+  // One free trial per NUMBER, forever (xbot_used_numbers, sql/005).
+  // Before 005 runs, derive from session history so the rule still holds.
+  async usedNumber(number) {
+    const num = String(number || '').replace(/\D/g, '');
+    if (!num) return null;
+    try {
+      const rows = await this.db.select('xbot_used_numbers', `?select=*&number=eq.${encodeURIComponent(num)}`);
+      return rows?.[0] || null;
+    } catch {
+      const sess = (await this.db.select('xbot_sessions',
+        `?select=*&number=eq.${encodeURIComponent(num)}&order=created_at.asc`).catch(() => [])) || [];
+      if (!sess.length) return null;
+      const first = sess[0];
+      const owner = first.account_id ? await this.accountById(first.account_id).catch(() => null) : null;
+      return {
+        number: num, account_id: first.account_id, last_account_id: sess[sess.length - 1].account_id,
+        first_paired_at: first.created_at, last_paired_at: sess[sess.length - 1].created_at,
+        trial_ends_at: owner?.trial_ends_at || null, pair_count: sess.length, derived: true,
+      };
+    }
+  }
+  async recordUsedNumber(number, accountId, trialEndsAt = null) {
+    const num = String(number || '').replace(/\D/g, '');
+    if (!num) return null;
+    const existing = await this.usedNumber(num).catch(() => null);
+    const now = new Date().toISOString();
+    const row = {
+      number: num,
+      account_id: existing?.account_id || accountId || null,
+      last_account_id: accountId || existing?.last_account_id || null,
+      first_paired_at: existing?.first_paired_at || now,
+      last_paired_at: now,
+      // Original trial end never moves: re-pairing cannot extend free days.
+      trial_ends_at: existing?.trial_ends_at || trialEndsAt || null,
+      pair_count: (existing?.pair_count || 0) + 1,
+      updated_at: now,
+    };
+    try { await this.db.upsert('xbot_used_numbers', [row], 'number'); }
+    catch { /* sql/005 not run yet; derived check still applies */ }
+    return row;
+  }
+  // Can this account pair this number? Blocked only when the number's free
+  // trial already ended and the account has not paid.
+  async canPairNumber(account, number) {
+    const num = String(number || '').replace(/\D/g, '');
+    if (!num) return { ok: true, used: null };
+    const used = await this.usedNumber(num).catch(() => null);
+    if (!used) return { ok: true, used: null };
+    if (this.isPaid(account)) return { ok: true, used };
+    if (used.trial_ends_at && Date.parse(used.trial_ends_at) <= Date.now()) {
+      return { ok: false, reason: 'trial_used', used };
+    }
+    return { ok: true, used };
+  }
+
   async activateTrialIfUnstarted(accountId, number = null) {
     if (!accountId) return null;
     const account = await this.accountById(accountId).catch(() => null);
     if (!account) return null;
+    // Used-number rule: this number already burned its free trial and the
+    // account has not paid -> block (caller disconnects the session).
+    const check = number ? await this.canPairNumber(account, number) : { ok: true, used: null };
+    if (!check.ok) {
+      await this.recordUsedNumber(number, accountId, check.used?.trial_ends_at).catch(() => {});
+      if (!account.trial_ends_at && check.used?.trial_ends_at) {
+        account.trial_ends_at = check.used.trial_ends_at;
+        await this.db.update('xbot_accounts', `?id=eq.${encodeURIComponent(account.id)}`,
+          { trial_ends_at: check.used.trial_ends_at }).catch(() => {});
+      }
+      await this.addNotification(accountId, {
+        type: 'trial_used',
+        title: 'Trial ya namba hii imeisha',
+        message: `Namba ${number} tayari ilitumia siku za majaribio. Lipia kifurushi kuendelea kuitumia.`,
+      }).catch(() => {});
+      return { started: false, blocked: true, reason: 'trial_used', account };
+    }
+    // Number still inside its original trial: inherit the remaining days,
+    // never a fresh trial.
+    if (number && check.used?.trial_ends_at && !account.trial_ends_at && !this.isPaid(account)) {
+      account.trial_ends_at = check.used.trial_ends_at;
+      await this.db.update('xbot_accounts', `?id=eq.${encodeURIComponent(account.id)}`,
+        { trial_ends_at: check.used.trial_ends_at }).catch(() => {});
+      await this.recordUsedNumber(number, accountId, check.used.trial_ends_at).catch(() => {});
+      return { started: false, inherited: true, trial_ends_at: check.used.trial_ends_at, account };
+    }
     // Never reset trial once it has already been started
     if (account.trial_ends_at) {
       await this.addBotEvent(accountId, {
@@ -96,6 +180,7 @@ export class Store {
         message: number ? `Namba ${number} imerudi hewani.` : 'Bot yako imerudi hewani.',
         number,
       }).catch(() => {});
+      if (number) await this.recordUsedNumber(number, accountId, account.trial_ends_at).catch(() => {});
       return { started: false, account };
     }
     // Respect admin trial rules
@@ -117,6 +202,7 @@ export class Store {
       trial_ends_at: trialEndsAt,
     });
     account.trial_ends_at = trialEndsAt;
+    if (number) await this.recordUsedNumber(number, accountId, trialEndsAt).catch(() => {});
     await this.addNotification(accountId, {
       type: 'trial_started',
       title: `Majaribio ya siku ${trialDays} yameanza`,

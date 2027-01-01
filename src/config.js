@@ -5,6 +5,10 @@ export function loadConfig(env = process.env) {
     harakaKey: (env.HARAKAPAY_API_KEY || '').trim(),
     groqApiKey: (env.GROQ_API_KEY || '').trim(),
     adminKey: (env.ADMIN_KEY || '').trim(),
+    // Multi-service: every Render service gets its own id (xbot-1, xbot-2…)
+    // and shares the same Supabase. Sessions are leased per service.
+    serviceId: (env.SERVICE_ID || env.RENDER_SERVICE_NAME || 'xbot-1').trim(),
+    serviceCapacity: Math.max(1, Number(env.SERVICE_CAPACITY || 50) || 50),
     port: Number(env.PORT || 3000),
   };
   const missing = [];

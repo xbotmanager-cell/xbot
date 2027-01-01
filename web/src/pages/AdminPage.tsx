@@ -691,6 +691,27 @@ export function AdminPage() {
               </GlassCard>
             </div>
 
+            <GlassCard className="p-0 overflow-hidden">
+              <div className="px-5 py-4 border-b border-[var(--border)] flex items-center justify-between">
+                <h2 className="text-sm font-bold text-[var(--ink)]">Services za Render</h2>
+                <span className="text-[11px] text-[var(--ink-muted)]">{(overview?.services || []).filter(svc => svc.alive).length} hai / {(overview?.services || []).length}</span>
+              </div>
+              <div className="divide-y divide-[var(--border)]">
+                {(overview?.services || []).map(svc => (
+                  <div key={svc.id} className="px-5 py-3 flex items-center justify-between gap-3 text-sm">
+                    <div className="min-w-0">
+                      <div className="font-mono text-xs font-bold text-[var(--ink)]">{svc.id}{svc.self ? ' · hii' : ''}</div>
+                      <div className="text-[11px] text-[var(--ink-muted)]">Sessions {svc.session_count ?? 0} / {svc.capacity ?? '—'} · heartbeat {svc.last_heartbeat_at ? formatDateTime(svc.last_heartbeat_at) : '—'}</div>
+                    </div>
+                    <StatusText label={svc.alive ? 'Hai' : 'Imekufa'} tone={svc.alive ? 'ok' : 'err'} />
+                  </div>
+                ))}
+                {(overview?.services || []).length === 0 && (
+                  <div className="px-5 py-8 text-center text-xs text-[var(--ink-muted)]">Hakuna service iliyojisajili bado. Weka SERVICE_ID kila Render service.</div>
+                )}
+              </div>
+            </GlassCard>
+
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               <GlassCard className="p-0 overflow-hidden">
                 <div className="px-5 py-4 border-b border-[var(--border)] flex items-center justify-between">

@@ -16,10 +16,14 @@ import {
   unwrapMessage, findMedia, safeHttpUrl, hostOf, searchYouTube, downloadWithYtDlp,
   convertMedia, sniffExt, VOICE_EFFECTS, screenshotWebsite, fmtDuration,
 } from './downloaders.js';
+import { registerExtraCommands } from './extraCommands.js';
+import { normalizePhone } from './phone.js';
+import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
 
 const STARTED_AT = Date.now();
 const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: false, antidelete: true };
-const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Owner'];
+const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'Owner'];
+export { CATEGORIES };
 
 // Ephemeral in-memory state only (live games, stopwatch). Warnings, settings,
 // toggles and bans persist in Supabase via ctx.store (xbot_settings).
@@ -157,7 +161,14 @@ export async function sendWithButtons(ctx, jid, text) {
   try { return await sendRaw(ctx, content, jid); }
   catch { return sendRaw(ctx, { text }, jid); }
 }
-const reply = (ctx, text, extra = {}) => send(ctx, { text, ...extra });
+const reply = (ctx, text, extra = {}) => {
+  // Image/video replies carry the text as caption (Baileys shape).
+  if ((extra.image || extra.video) && text && !extra.caption) {
+    const { image, video, ...rest } = extra;
+    return send(ctx, { ...(image ? { image } : { video }), caption: text, ...rest });
+  }
+  return send(ctx, { text, ...extra });
+};
 const usage = (ctx, u) => reply(ctx, `Usage: ${prefixOf(ctx)}${u}`);
 const fail = (ctx, text) => reply(ctx, `❌ ${text}`);
 
@@ -291,6 +302,7 @@ export const COMMANDS = [];
 const byName = new Map();
 function def(category, name, description, usageText, run, aliases = []) {
   if (byName.has(name)) throw new Error(`Duplicate command: ${name}`);
+  for (const a of aliases) if (byName.has(a)) throw new Error(`Duplicate command alias: ${a}`);
   const cmd = { name, aliases, category, description, usage: usageText, run };
   COMMANDS.push(cmd);
   byName.set(name, cmd);
@@ -301,7 +313,9 @@ export function countCommands() { return COMMANDS.length; }
 const inCategory = cat => COMMANDS.filter(c => c.category === cat);
 
 const CATEGORY_ICONS = { General:'🌐', AI:'🤖', Group:'👥', Media:'🎬', 'Fun & Games':'🎮',
-  Tools:'🛠️', Converters:'🔄', Math:'🧮', Clocks:'🕐', 'Search & Info':'🔎', Owner:'👑' };
+  Tools:'🛠️', Converters:'🔄', Math:'🧮', Clocks:'🕐', 'Search & Info':'🔎', Sports:'⚽',
+  Anime:'🌸', 'Text Effects':'✨', Logo:'🎨', Education:'🎓', Religion:'🕌', Health:'❤️',
+  Finance:'💰', Science:'🔬', Geography:'🌍', Owner:'👑' };
 export function categoryMenu(ctx, cat) {
   const p = prefixOf(ctx);
   // Vertical: one command per line (.ask / .ai / .roast), never horizontal dots.
@@ -400,7 +414,7 @@ export async function sendMenu(ctx, text, { main = false } = {}) {
 // ---------- General ----------
 def('General', 'menu', 'Show the main menu, or one category', 'menu [category]', async ctx => {
   const wanted = (ctx.argText || '').toLowerCase();
-  const cat = CATEGORIES.find(c => c.toLowerCase() === wanted || c.split(' ')[0].toLowerCase() === wanted);
+  const cat = CATEGORIES.find(c => c.toLowerCase() === wanted || c.split(' ')[0].toLowerCase() === wanted || c.toLowerCase().replace(/[^a-z]/g, '') === wanted.replace(/[^a-z]/g, ''));
   return sendMenu(ctx, cat ? categoryMenu(ctx, cat) : mainMenu(ctx), { main: !cat });
 }, ['start']);
 def('General', 'allmenu', 'Show every command', 'allmenu', async ctx => {
@@ -412,7 +426,7 @@ def('General', 'allmenu', 'Show every command', 'allmenu', async ctx => {
 def('General', 'help', 'Explain a command or category', 'help <command|category>', async ctx => {
   const q = (ctx.argText || '').toLowerCase().replace(new RegExp(`^\\${prefixOf(ctx)}`), '');
   if (!q) return reply(ctx, mainMenu(ctx));
-  const cat = CATEGORIES.find(c => c.toLowerCase() === q || c.split(' ')[0].toLowerCase() === q);
+  const cat = CATEGORIES.find(c => c.toLowerCase() === q || c.split(' ')[0].toLowerCase() === q || c.toLowerCase().replace(/[^a-z]/g, '') === q.replace(/[^a-z]/g, ''));
   if (cat) return reply(ctx, categoryMenu(ctx, cat));
   const cmd = byName.get(q);
   if (!cmd) return fail(ctx, `No command called "${q}". Try ${prefixOf(ctx)}allmenu`);
@@ -475,6 +489,163 @@ def('General', 'myaccount', 'Show your trial / paid-until dates', 'myaccount', c
   const fmt = d => (d ? new Date(d).toLocaleDateString('en-GB') : '—');
   return reply(ctx, box('My Account', [`Trial ends: ${fmt(a.trial_ends_at)}`, `Paid until: ${fmt(a.paid_until)}`, `Extra numbers: ${a.extra_numbers ?? 0}`]));
 }, ['plan', 'account']);
+def('General', 'pair', 'Generate a WhatsApp pairing code for a number', 'pair <number>', async ctx => {
+  const raw = ctx.argText || userPart(ctx.sender);
+  const phone = normalizePhone(raw);
+  if (!phone) return usage(ctx, 'pair <number with country code>  e.g. pair 255712345678');
+  if (!ctx.sessions || !ctx.store || !ctx.account) return fail(ctx, 'Pairing is not available on this bot right now.');
+  const account = ctx.account;
+  if (!ctx.store.isActive(account)) {
+    return fail(ctx, `Trial/package ended. Pay for a bundle to continue: ${setting(ctx, 'siteDomain', 'xbot.lupinverse.site')}`);
+  }
+  // One free trial per number ever: used + expired + unpaid = must pay.
+  const canPair = await ctx.store.canPairNumber?.(account, phone).catch(() => ({ ok: true })) ?? { ok: true };
+  if (!canPair.ok) {
+    return fail(ctx, `Number ${phone} already used its free trial days. Pay for a bundle to pair it again: ${setting(ctx, 'siteDomain', 'xbot.lupinverse.site')}`);
+  }
+  const existing = await ctx.store.sessionsOf(account.id).catch(() => []);
+  const sameNumber = existing.find(x => x.number === phone && ['pairing', 'connecting', 'connected'].includes(x.status));
+  if (sameNumber?.status === 'connected') return reply(ctx, `✅ Number ${phone} is already connected.`);
+  const active = existing.filter(x => x.status === 'connected'
+    || (['pairing', 'connecting'].includes(x.status)
+      && Date.now() - Date.parse(x.updated_at || x.created_at || 0) < 10 * 60 * 1000));
+  if (!sameNumber && active.length >= ctx.store.allowedNumbers(account)) {
+    return fail(ctx, `Number limit reached. Pay for a bigger bundle to add more numbers: ${setting(ctx, 'siteDomain', 'xbot.lupinverse.site')}`);
+  }
+  const row = sameNumber || { id: `ses_${crypto.randomBytes(8).toString('hex')}`, account_id: account.id, number: phone, status: 'pairing' };
+  const assigned = ctx.cluster ? await ctx.cluster.assignService().catch(() => ctx.cluster.serviceId) : null;
+  if (!sameNumber) {
+    if (ctx.cluster && ctx.cluster.available !== false) {
+      Object.assign(row, { service_id: assigned, method: 'pairing', pairing_code: null, qr: null, pairing_error: null });
+    }
+    try { await ctx.store.db.insert('xbot_sessions', row); }
+    catch (e) {
+      if (!row.service_id) return fail(ctx, 'Could not start pairing. Try again in a moment.');
+      delete row.service_id; delete row.method; delete row.pairing_code; delete row.qr; delete row.pairing_error;
+      if (ctx.cluster) ctx.cluster.available = false;
+      await ctx.store.db.insert('xbot_sessions', row).catch(() => {});
+    }
+  }
+  let code = sameNumber?.pairing_code || null;
+  let pairingError = null;
+  if (!code && (!ctx.cluster || ctx.cluster.available === false || assigned === ctx.cluster.serviceId || sameNumber)) {
+    const entry = await ctx.sessions.start(row, phone, { method: 'pairing' }).catch(e => ({ pairing_error: e.message }));
+    code = entry?.pairingCode || null;
+    pairingError = entry?.pairing_error || null;
+  }
+  if (!code && !pairingError) {
+    // Another service owns it: wait for the code to land on the session row.
+    for (let i = 0; i < 15 && !code && !pairingError; i++) {
+      await sleep(2000);
+      const rows = await ctx.store.db.select('xbot_sessions', `?select=*&id=eq.${encodeURIComponent(row.id)}`).catch(() => []);
+      code = rows?.[0]?.pairing_code || null;
+      pairingError = rows?.[0]?.pairing_error || null;
+      if (rows?.[0]?.status === 'connected') return reply(ctx, `✅ Number ${phone} is already connected.`);
+    }
+  }
+  if (!code) return fail(ctx, pairingError || 'Pairing code did not arrive. Try .pair again in a moment.');
+  return reply(ctx, box('🔗 Pairing Code', [
+    `Number: ${phone}`,
+    `Code: *${code}*`,
+    '',
+    'WhatsApp → Settings → Linked devices →',
+    'Link a device → Link with phone number instead,',
+    'then enter this code.',
+  ]));
+});
+
+def('General', 'pay', 'Buy a bundle: HarakaPay payment prompt to your Tanzania number', 'pay <day|week|month|days> [phone]', async ctx => {
+  const bundles = (setting(ctx, 'bundles', []) || []).filter(b => b.active !== false);
+  const wanted = String(ctx.args[0] || '').toLowerCase();
+  const aliases = { siku: 'day', wiki: 'week', mwezi: 'month', '1': 'day', '7': 'week', '30': 'month' };
+  let bundle = bundles.find(b => b.id === (aliases[wanted] || wanted)
+    || String(b.label || '').toLowerCase() === wanted);
+  // Any days: .pay 14 / .pay 14days / .pay 3d — priced per day from the
+  // day bundle (or cheapest per-day bundle), clean and predictable.
+  const customDays = !bundle && /^(\d{1,3})(d|days?|siku)?$/.test(wanted) ? Number(wanted.match(/^\d+/)[0]) : 0;
+  if (!bundle && customDays >= 1 && customDays <= 365 && bundles.length) {
+    const perDay = Math.min(...bundles.map(b => Number(b.price_tzs ?? b.price ?? 0) / Math.max(1, Number(b.days || 1))));
+    bundle = {
+      id: `custom-${customDays}`, label: `${customDays} day${customDays === 1 ? '' : 's'}`,
+      days: customDays, price_tzs: Math.ceil(perDay * customDays),
+      extra_numbers: customDays >= 30 ? 5 : customDays >= 7 ? 2 : 1,
+    };
+  }
+  if (!bundle) {
+    const p = prefixOf(ctx);
+    const dayLabel = d => `${d} day${Number(d) === 1 ? '' : 's'}`;
+    return reply(ctx, treeBox('💰 BUNDLES', [
+      ...bundles.flatMap(b => [
+        `𖣘 ➤ ${p}pay ${b.id}`,
+        `     ${dayLabel(b.days)} — TZS ${Number(b.price_tzs ?? b.price ?? 0).toLocaleString('en-US')}`,
+      ]),
+      '',
+      `𖣘 ➤ ${p}pay <days>`,
+      `     Any days you want — e.g. ${p}pay 14`,
+      '',
+      `𖣘 ➤ Example: ${p}pay week 0712345678`,
+      '𖣘 ➤ Tanzania numbers only',
+      '     HarakaPay USSD prompt',
+    ]));
+  }
+  if (!ctx.store || !ctx.account) return fail(ctx, 'Payment is not available on this bot right now.');
+  const rawPhone = ctx.args[1] || userPart(ctx.sender);
+  if (!isTzPhone(rawPhone)) return fail(ctx, 'Payment is for Tanzania numbers only. Example: .pay week 0712345678');
+  const phone = normalizeTz(rawPhone);
+  const pay = ctx.harakaPay || new HarakaPay(ctx.harakaKey || process.env.HARAKAPAY_API_KEY);
+  if (!pay.key) return fail(ctx, 'Payment is not set up yet. The owner must add HARAKAPAY_API_KEY.');
+  const amount = Number(bundle.price_tzs ?? bundle.price ?? 0);
+  const payment = {
+    id: `pay_${crypto.randomBytes(8).toString('hex')}`,
+    account_id: ctx.account.id, bundle_id: bundle.id,
+    amount_tzs: amount, phone, status: 'pending',
+  };
+  await ctx.store.db.insert('xbot_payments', payment);
+  let out;
+  try {
+    out = await pay.collect({ phone, amount, orderId: payment.id });
+  } catch (e) {
+    await ctx.store.db.update('xbot_payments', `?id=eq.${encodeURIComponent(payment.id)}`, { status: 'failed' }).catch(() => {});
+    return fail(ctx, `Payment prompt failed: ${e.message}`);
+  }
+  const providerRef = out?.reference || out?.transaction_id || out?.order_id || null;
+  if (providerRef) {
+    payment.provider_ref = String(providerRef);
+    await ctx.store.db.update('xbot_payments', `?id=eq.${encodeURIComponent(payment.id)}`,
+      { provider_ref: payment.provider_ref }).catch(() => {});
+  }
+  await reply(ctx, box('📲 Payment Prompt Sent', [
+    `Bundle: ${bundle.label} (${bundle.days} day(s))`,
+    `Amount: TZS ${amount.toLocaleString('en-US')}`,
+    `Number: ${phone}`,
+    '',
+    'Check your phone and confirm with your PIN.',
+    'Waiting for confirmation…',
+  ]));
+  // Confirm: poll HarakaPay, then extend days + send receipt.
+  const attempts = ctx.payPollAttempts ?? 24;
+  const delayMs = ctx.payPollMs ?? 5000;
+  for (let i = 0; i < attempts; i++) {
+    await sleep(delayMs);
+    const st = await pay.status(payment.id).catch(() => ({ paid: false }));
+    if (!st.paid) continue;
+    const ref = st.raw?.reference || st.raw?.transaction_id || providerRef;
+    const paidUntil = await ctx.store.applyPayment(ctx.account, bundle, phone);
+    await ctx.store.db.update('xbot_payments', `?id=eq.${encodeURIComponent(payment.id)}`,
+      { status: 'paid', ...(ref ? { provider_ref: String(ref) } : {}) }).catch(() => {});
+    return reply(ctx, box('🧾 Receipt — Payment Confirmed', [
+      `Receipt: XBT-${payment.id.replace(/^pay_/, '').slice(0, 8).toUpperCase()}`,
+      `Bundle: ${bundle.label} (${bundle.days} day(s))`,
+      `Amount: TZS ${amount.toLocaleString('en-US')}`,
+      `Number: ${phone}`,
+      `Paid until: ${new Date(paidUntil).toLocaleDateString('en-GB')}`,
+      `Extra numbers: ${ctx.account.extra_numbers ?? bundle.extra_numbers ?? 0}`,
+      '',
+      `Bot died after trial? Pair again: ${prefixOf(ctx)}pair ${phone}`,
+    ]));
+  }
+  return reply(ctx, `⏳ Payment not confirmed yet for ${phone}. If you already paid, wait a moment — your days will be added automatically. Order: ${payment.id}`);
+}, ['buy']);
 
 // ---------- AI (Groq) ----------
 async function askGroq(ctx, system, prompt) {
@@ -1555,13 +1726,33 @@ def('Search & Info', 'define', 'Dictionary definition of a word', 'define <word>
     return reply(ctx, `📖 ${d[0].word} (${meaning.partOfSpeech})\n${defn}`);
   });
 }, ['dictionary']);
+let countriesCache = null;
+async function loadCountries() {
+  // REST Countries v3.1 is deprecated and v5 needs a key; the open
+  // world-countries dataset has the same shape. Fetched once, cached.
+  if (!countriesCache) {
+    countriesCache = fetchJson('https://unpkg.com/world-countries@5.0.0/countries.json')
+      .catch(e => { countriesCache = null; throw e; });
+  }
+  return countriesCache;
+}
 def('Search & Info', 'country', 'Info about a country', 'country <name>', ctx => {
   if (!ctx.argText) return usage(ctx, 'country <name>');
   return api(ctx, 'country info', async () => {
-    const d = await fetchJson(`https://restcountries.com/v3.1/name/${encodeURIComponent(ctx.argText)}`);
-    const c = d[0];
+    const all = await loadCountries();
+    const q = ctx.argText.toLowerCase();
+    const c = all.find(x => x.name?.common?.toLowerCase() === q || x.name?.official?.toLowerCase() === q)
+      || all.find(x => x.name?.common?.toLowerCase().includes(q));
+    if (!c) return fail(ctx, `No country found for "${ctx.argText}".`);
+    let population = '—';
+    try {
+      const wb = await fetchJson(`https://api.worldbank.org/v2/country/${c.cca3}/indicator/SP.POP.TOTL?format=json&per_page=5`);
+      const latest = (wb?.[1] || []).find(r => r.value);
+      if (latest) population = `${latest.value.toLocaleString('en-US')} (${latest.date})`;
+    } catch { /* population is a bonus */ }
     return reply(ctx, box(c.name.common, [
-      `Capital: ${c.capital?.[0] || '—'}`, `Region: ${c.region}`, `Population: ${c.population.toLocaleString('en-US')}`,
+      `Capital: ${c.capital?.[0] || '—'}`, `Region: ${c.region}${c.subregion ? ` (${c.subregion})` : ''}`,
+      `Population: ${population}`,
       `Currency: ${Object.values(c.currencies || {}).map(v => `${v.name} (${v.symbol || ''})`).join(', ') || '—'}`,
       `Languages: ${Object.values(c.languages || {}).join(', ') || '—'}`,
     ]));
@@ -1613,7 +1804,7 @@ def('Search & Info', 'ytinfo', 'YouTube video info', 'ytinfo <youtube link>', ct
     const d = await fetchJson(`https://www.youtube.com/oembed?url=${encodeURIComponent(ctx.argText)}&format=json`);
     await send(ctx, { image: { url: d.thumbnail_url }, caption: `🎬 ${d.title}\nChannel: ${d.author_name}` });
   });
-}, ['youtube']);
+});
 def('Search & Info', 'tiktokinfo', 'TikTok video info', 'tiktokinfo <tiktok link>', ctx => {
   if (!ctx.argText) return usage(ctx, 'tiktokinfo <tiktok link>');
   return api(ctx, 'TikTok info', async () => {
@@ -2100,6 +2291,13 @@ def('Owner', 'backup', 'Send settings as JSON (secrets hidden)', 'backup', async
   if (!(await requireOwner(ctx))) return;
   const safe = Object.fromEntries(Object.entries(ctx.settings || {}).filter(([k]) => !/(key|token|secret|password)/i.test(k)));
   return reply(ctx, `Settings backup:\n${JSON.stringify(safe, null, 2).slice(0, 3500)}`);
+});
+
+// ---------- extra categories (Sports/Anime/Text Effects/Logo/Education/
+// Religion/Health/Finance/Science/Geography) ----------
+registerExtraCommands(def, {
+  reply, usage, fail, box, pick, randInt, fmtNum, fetchJson, api, hashCode,
+  sendImage: (ctx, buffer, caption) => send(ctx, { image: buffer, caption }),
 });
 
 // ---------- dispatcher ----------

@@ -61,8 +61,8 @@ function makeCtx(text, { sock = mockSock(), settings = { prefix: '.', bot_name: 
 const lastText = sock => [...sock.sent].reverse().map(s => s.content.text || s.content.caption || s.content.interactive?.body || '').find(Boolean) || '';
 const buttonsOf = content => content.interactive?.nativeFlow?.buttons || [];
 
-test('registry has 200+ unique real commands across categories', () => {
-  assert.ok(countCommands() >= 200, `count=${countCommands()}`);
+test('registry has 600+ unique real commands across categories', () => {
+  assert.ok(countCommands() >= 600, `count=${countCommands()}`);
   assert.equal(COMMANDS.length, countCommands());
   const names = COMMANDS.map(c => c.name);
   assert.equal(new Set(names).size, names.length, 'duplicate command names');
@@ -72,7 +72,12 @@ test('registry has 200+ unique real commands across categories', () => {
     for (const alias of cmd.aliases) assert.ok(!names.includes(alias), `alias collides with command: ${alias}`);
   }
   const categories = [...new Set(COMMANDS.map(c => c.category))];
-  for (const expected of ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Owner']) {
+  // No repeated names, aliases, or descriptions (same-function guard).
+  const aliases = COMMANDS.flatMap(c => c.aliases);
+  assert.equal(new Set(aliases).size, aliases.length, 'duplicate aliases');
+  const descriptions = COMMANDS.map(c => c.description.toLowerCase());
+  assert.equal(new Set(descriptions).size, descriptions.length, 'duplicate descriptions');
+  for (const expected of ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'Owner']) {
     assert.ok(categories.includes(expected), `missing category ${expected}`);
     assert.ok(COMMANDS.some(c => c.category === expected), `empty category ${expected}`);
   }

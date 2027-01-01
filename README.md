@@ -1,6 +1,6 @@
 # XBOT Platform
 
-WhatsApp bot platform: multi-session Baileys bot (369 commands) + pairing website
+WhatsApp bot platform: multi-session Baileys bot (621 commands) + pairing website
 (xbot.lupinverse.site) in Swahili, monochrome xmonitor style.
 
 ## How it works
@@ -56,8 +56,34 @@ WhatsApp bot platform: multi-session Baileys bot (369 commands) + pairing websit
 - Bot replies English, website Swahili. Nothing hardcoded: defaults in
   `src/config.js`, real settings in Supabase `xbot_settings`.
 
+- `.pair <number>` in WhatsApp generates a pairing code directly in chat.
+  One free trial per NUMBER ever (`xbot_used_numbers`, run
+  `sql/005_used_numbers.sql`): trial days end -> session dies, and the same
+  number cannot pair again free -- it must pay (website connect and `.pair`
+  both enforce it; paid accounts pair normally).
+- `.pay <day|week|month> [phone]` (alias `.buy`) sends a HarakaPay USSD/STK
+  prompt to a Tanzania number only, confirms payment, extends days and
+  sends a receipt in chat.
+
+## Multi-service (many Render services, one Supabase)
+- Run `sql/004_multi_service.sql` once. Deploy the same repo to as many
+  Render services as needed; each gets its own env `SERVICE_ID=xbot-1`,
+  `xbot-2`, ... (and optional `SERVICE_CAPACITY=50`), same Supabase env.
+- Each service heartbeats into `xbot_services` every 15s. A session is
+  leased to exactly one service (`xbot_sessions.service_id` +
+  `lease_expires_at`, conditional-update claim, so no session ever runs on
+  two services). New pairing is assigned to the least-loaded alive
+  service; pairing code/QR is stored on the session row so the website
+  works whichever service it hits. If a service dies, its leases expire
+  (~45s) and another service takes its sessions over automatically.
+- Admin overview shows every service (alive/dead, sessions, capacity);
+  `GET /api/admin/services` too. Settings sync to all services every 15s;
+  Admin channel Follow reaches every service's live sessions.
+- Until `sql/004` runs, a service logs a warning and runs single-service
+  exactly as before.
+
 ## Setup
-1. Run `sql/001_xbot_schema.sql` in bot Supabase project SQL Editor (existing DB: also `sql/002_paid_number.sql`).
+1. Run `sql/001_xbot_schema.sql` in bot Supabase project SQL Editor (existing DB: also `sql/002_paid_number.sql`, `sql/003_processed_messages.sql`, `sql/004_multi_service.sql`, `sql/005_used_numbers.sql`).
 2. Env (important only):
 ```
 SUPABASE_URL=https://plauirucfbipbzngeshc.supabase.co

@@ -77,14 +77,26 @@ export async function requestPairingCodeWithRetry(sock, rawPhone, {
 
 // Multi-session manager: one Baileys socket per connected number.
 export class SessionManager {
-  constructor({ db, store, settings, onMessage, logger = console,
+  constructor({ db, store, settings, onMessage, logger = console, cluster = null,
     loadBaileys = () => import('@whiskeysockets/baileys'),
     pairingTimeoutMs = 30000, pairingAttempts = 3, pairingRetryDelayMs = 1000,
     reconnectDelayMs = 3000, maxPairingReconnects = 3 }) {
-    Object.assign(this, { db, store, settings, onMessage, logger, loadBaileys,
+    Object.assign(this, { db, store, settings, onMessage, logger, cluster, loadBaileys,
       pairingTimeoutMs, pairingAttempts, pairingRetryDelayMs, reconnectDelayMs, maxPairingReconnects });
     this.live = new Map(); // sessionId -> { sock, qr, pairingCode, pairing_error, status, number }
     this.reconnects = new Map(); // sessionId -> unpaired reconnect count
+  }
+
+  // Session row update that tolerates pre-004 schema (pairing columns absent).
+  async updateSession(sessionId, patch) {
+    try {
+      await this.db.update('xbot_sessions', `?id=eq.${sessionId}`, patch);
+    } catch (e) {
+      const { pairing_code, qr, pairing_error, method, service_id, lease_expires_at, ...core } = patch;
+      if (Object.keys(core).length) {
+        await this.db.update('xbot_sessions', `?id=eq.${sessionId}`, core).catch(() => {});
+      }
+    }
   }
 
   async start(sessionRow, phone, { method } = {}) {
@@ -94,6 +106,16 @@ export class SessionManager {
       return existing;
     }
     if (existing) this.live.delete(sessionRow.id); // failed/closed: fresh attempt
+
+    // Multi-service lease: only the owning service runs this socket.
+    if (this.cluster) {
+      const owned = await this.cluster.claim(sessionRow.id).catch(e => { this.logger.error('claim', e.message); return false; });
+      if (!owned) {
+        const err = new Error('Session inaendeshwa na service nyingine.');
+        err.code = 'SESSION_OWNED_ELSEWHERE';
+        throw err;
+      }
+    }
 
     const rawPhone = phone ?? sessionRow.number ?? null;
     const number = rawPhone ? normalizePhone(rawPhone) : null;
@@ -137,6 +159,7 @@ export class SessionManager {
         entry.qrSeq = (entry.qrSeq || 0) + 1;
         entry.qrUpdatedAt = Date.now();
         entry._ready = true;
+        this.updateSession(sessionRow.id, { qr: u.qr, pairing_error: null, updated_at: new Date().toISOString() }).catch(() => {});
       }
       if (u.connection === 'open') {
         entry._ready = true;
@@ -145,14 +168,26 @@ export class SessionManager {
         entry.pairing_error = null;
         this.reconnects.delete(sessionRow.id);
         entry.number = (sock.user?.id || '').split(':')[0].split('@')[0] || entry.number;
-        await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
-          { status: 'connected', number: entry.number, updated_at: new Date().toISOString() }).catch(() => {});
+        await this.updateSession(sessionRow.id,
+          { status: 'connected', number: entry.number, qr: null, pairing_code: null, pairing_error: null, updated_at: new Date().toISOString() });
         // Trial begins ONLY upon first real successful bot deployment!
         if (sessionRow.account_id && this.store?.activateTrialIfUnstarted) {
           const res = await this.store.activateTrialIfUnstarted(sessionRow.account_id, entry.number).catch(() => null);
           if (res?.account) {
             entry._account = res.account;
             entry._accountAt = Date.now();
+          }
+          if (res?.blocked) {
+            // Number already used its free trial: session dies immediately.
+            entry.status = 'expired';
+            entry._terminal = true;
+            entry.pairing_error = 'Namba hii tayari ilitumia siku za majaribio (trial). Lipia kifurushi kuendelea.';
+            await this.updateSession(sessionRow.id,
+              { status: 'expired', pairing_error: entry.pairing_error, updated_at: new Date().toISOString() });
+            await this.cluster?.release(sessionRow.id).catch(() => {});
+            try { sock.end?.(); } catch {}
+            this.live.delete(sessionRow.id);
+            return;
           }
           if (!res?.started && this.store?.addNotification) {
             await this.store.addNotification?.(sessionRow.account_id, {
@@ -173,8 +208,9 @@ export class SessionManager {
           entry.status = 'failed';
           entry._terminal = true;
           entry.pairing_error = pairingErrorMessage(u.lastDisconnect?.error || new Error('logged out'));
-          await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
-            { status: 'logged_out', updated_at: new Date().toISOString() }).catch(() => {});
+          await this.updateSession(sessionRow.id,
+            { status: 'logged_out', pairing_error: entry.pairing_error, updated_at: new Date().toISOString() });
+          await this.cluster?.release(sessionRow.id).catch(() => {});
           if (sessionRow.account_id && this.store?.addNotification) {
             await this.store.addNotification?.(sessionRow.account_id, {
               type: 'bot_disconnected',
@@ -207,8 +243,9 @@ export class SessionManager {
             entry._terminal = true;
             entry.pairing_error = pairingErrorMessage(u.lastDisconnect?.error || new Error('Connection Closed'));
             this.live.set(sessionRow.id, entry);
-            await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
-              { status: 'failed', updated_at: new Date().toISOString() }).catch(() => {});
+            await this.updateSession(sessionRow.id,
+              { status: 'failed', pairing_error: entry.pairing_error, updated_at: new Date().toISOString() });
+            await this.cluster?.release(sessionRow.id).catch(() => {});
           }
         }
       }
@@ -244,6 +281,7 @@ export class SessionManager {
               logger: this.logger,
             });
             entry.pairing_error = null;
+            await this.updateSession(sessionRow.id, { pairing_code: entry.pairingCode, pairing_error: null, method: 'pairing', updated_at: new Date().toISOString() });
             this.logger.log?.(`pairing code ready for ${number}`);
           } else {
             // QR method: wait until the QR actually exists before answering,
@@ -257,8 +295,9 @@ export class SessionManager {
           entry.pairingCode = null;
           entry.pairing_error = pairingErrorMessage(e);
           this.logger.error(`pairing failed for ${number || sessionRow.id}: ${e.message}`);
-          await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
-            { status: 'failed', updated_at: new Date().toISOString() }).catch(() => {});
+          await this.updateSession(sessionRow.id,
+            { status: 'failed', pairing_code: null, pairing_error: entry.pairing_error, updated_at: new Date().toISOString() });
+          await this.cluster?.release(sessionRow.id).catch(() => {});
           try { sock.end?.(); } catch {}
         }
       })();
@@ -268,9 +307,53 @@ export class SessionManager {
     return entry;
   }
   async restoreAll() {
-    const rows = await this.db.select('xbot_sessions', '?select=*&status=eq.connected').catch(() => []);
-    for (const row of rows || []) await this.start(row).catch(e => this.logger.error(e));
-    return (rows || []).length;
+    // Cluster mode: run sessions assigned to me, unassigned, or whose owner
+    // lease expired (dead service takeover). Legacy: all connected.
+    const queue = this.cluster ? await this.cluster.workQueue().catch(() => null) : null;
+    const rows = queue ?? (await this.db.select('xbot_sessions', '?select=*&status=eq.connected').catch(() => [])) ?? [];
+    let started = 0;
+    for (const row of rows) {
+      const method = row.method === 'qr' ? 'qr' : row.number ? 'pairing' : 'qr';
+      await this.start(row, row.number, { method })
+        .then(() => { started++; })
+        .catch(e => { if (e.code !== 'SESSION_OWNED_ELSEWHERE') this.logger.error(e); });
+    }
+    return started;
+  }
+
+  // One cluster tick: heartbeat, renew my leases (stop sockets I lost),
+  // honour stop/expire done from another service, take over orphaned work.
+  async pollCluster() {
+    if (!this.cluster) return;
+    await this.cluster.heartbeat(this.live.size).catch(() => {});
+    if (this.cluster.available === false) return;
+    const activeIds = [...this.live.entries()].filter(([, e]) => ['pairing', 'connecting', 'connected'].includes(e.status)).map(([sid]) => sid);
+    const lost = await this.cluster.renew(activeIds).catch(() => []);
+    for (const sid of lost) {
+      this.logger.error?.(`[cluster] lease lost for ${sid}, stopping local socket`);
+      this.stopLocal(sid);
+    }
+    // Another service may have stopped/expired/deleted a session I run.
+    for (const sid of activeIds) {
+      const row = await this.cluster.sessionRow(sid).catch(() => null);
+      if (!row || ['stopped', 'expired', 'logged_out', 'failed'].includes(row.status)
+        || (row.service_id && row.service_id !== this.cluster.serviceId)) {
+        this.stopLocal(sid);
+      }
+    }
+    const queue = await this.cluster.workQueue().catch(() => null);
+    for (const row of queue || []) {
+      if (this.live.has(row.id)) continue;
+      const method = row.method === 'qr' ? 'qr' : row.number ? 'pairing' : 'qr';
+      this.start(row, row.number, { method })
+        .catch(e => { if (e.code !== 'SESSION_OWNED_ELSEWHERE') this.logger.error(e); });
+    }
+  }
+
+  stopLocal(sessionId) {
+    const e = this.live.get(sessionId);
+    if (e) { e._terminal = true; try { e.sock?.end(); } catch {} this.live.delete(sessionId); }
+    this.reconnects.delete(sessionId);
   }
   async handleIncoming(sock, entry, sessionRow, baileys, msg) {
     // Fast path: only delete-notices go through antidelete; normal commands
@@ -341,6 +424,7 @@ export class SessionManager {
       };
     }
     return {
+      service_id: this.cluster?.serviceId || null,
       status: e.status, number: e.number, qr: e.qr,
       qr_seq: e.qrSeq || 0, qr_updated_at: e.qrUpdatedAt || null,
       pairingCode: e.pairingCode, pairing_code: e.pairingCode,
@@ -348,9 +432,10 @@ export class SessionManager {
     };
   }
   async stop(sessionId) {
-    const e = this.live.get(sessionId);
-    if (e) { e._terminal = true; try { e.sock?.end(); } catch {} this.live.delete(sessionId); }
-    this.reconnects.delete(sessionId);
-    await this.db.update('xbot_sessions', `?id=eq.${sessionId}`, { status: 'stopped' }).catch(() => {});
+    this.stopLocal(sessionId);
+    // Status first: whichever service runs it sees 'stopped' on its next
+    // cluster tick and stops its socket too. Then clear my lease if mine.
+    await this.updateSession(sessionId, { status: 'stopped', qr: null, pairing_code: null, updated_at: new Date().toISOString() });
+    await this.cluster?.release(sessionId).catch(() => {});
   }
 }

@@ -5,6 +5,7 @@ import { SessionManager } from './sessions.js';
 import { createServer } from './server.js';
 import { handleCommand, extractInteractiveCommand } from './commands.js';
 import { loadProcessed } from './dedupe.js';
+import { Cluster } from './cluster.js';
 
 const cfg = loadConfig(); // fail fast: Supabase-only, no memory fallback
 const db = new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
@@ -12,8 +13,12 @@ const store = new Store(db);
 await store.loadSettings(); // fail fast if Supabase unreachable
 await loadProcessed(db).catch(e => console.error('processed preload', e.message));
 
+const cluster = new Cluster({ db, serviceId: cfg.serviceId, capacity: cfg.serviceCapacity });
+await cluster.heartbeat(0).catch(() => {});
+console.log(`[cluster] service ${cluster.serviceId} capacity ${cluster.capacity}${cluster.available === false ? ' (single-service until sql/004 runs)' : ''}`);
+
 const sessions = new SessionManager({
-  db, store, settings: store.settings,
+  db, store, settings: store.settings, cluster,
   onMessage: async ({ sock, msg, session, account }) => {
     const jid = msg.key.remoteJid;
     const prefix = store.settings.prefix || '.';
@@ -23,11 +28,25 @@ const sessions = new SessionManager({
     if (!text.startsWith(prefix)) return;
     const [cmd, ...args] = text.slice(prefix.length).trim().split(/\s+/);
     await handleCommand({ sock, msg, jid, sender: msg.key.participant || jid, cmd: cmd.toLowerCase(),
-      text, args, prefix, settings: store.settings, store, session, account, groqApiKey: cfg.groqApiKey });
+      text, args, prefix, settings: store.settings, store, session, account, sessions, cluster, groqApiKey: cfg.groqApiKey, harakaKey: cfg.harakaKey });
   },
 });
 
 await sessions.restoreAll().catch(e => console.error('restore', e.message));
+
+// Cluster tick: heartbeat + lease renew/takeover + settings sync, so admin
+// changes and channel-follow requests reach every Render service.
+let lastFollowRequestAt = store.settings.channel_follow_request?.at || null;
+const clusterTimer = setInterval(async () => {
+  await store.loadSettings().catch(e => console.error('settings sync', e.message));
+  await sessions.pollCluster().catch(e => console.error('cluster tick', e.message));
+  const followAt = store.settings.channel_follow_request?.at || null;
+  if (followAt && followAt !== lastFollowRequestAt) {
+    lastFollowRequestAt = followAt;
+    await sessions.followAllChannels().catch(e => console.error('channel follow', e.message));
+  }
+}, 15000);
+clusterTimer.unref?.();
 
 // Enforce trial & subscription expiration on the backend every 60 seconds.
 const enforceTimer = setInterval(async () => {
@@ -62,5 +81,5 @@ const enforceTimer = setInterval(async () => {
 }, 60_000);
 enforceTimer.unref?.();
 
-createServer({ cfg, store, sessions }).listen(cfg.port, '0.0.0.0', () =>
+createServer({ cfg, store, sessions, cluster }).listen(cfg.port, '0.0.0.0', () =>
   console.log(`XBOT platform live on http://0.0.0.0:${cfg.port}`));
