@@ -54,6 +54,16 @@ export const DEFAULT_SETTINGS = {
   max_download_mb: 50,
   buttons_enabled: false, // OFF until owner runs .buttons on
   antidelete: true,
+  // Anti + auto automation (per-group/per-session toggles in Supabase)
+  session_toggles: {},
+  warn_limit: 3,
+  flood_limit: 8,
+  spam_limit: 3,
+  tag_limit: 5,
+  autoreact_emoji: '❤️',
+  scheduled_messages: [],
+  reminders: [],
+  analytics: {},
   disabled_commands: [],
   main_channel: { invite: 'https://whatsapp.com/channel/0029VbEO2qH8V0trYvsxMw2W', jid: null, name: 'XBOT' },
   follow_channels: [],

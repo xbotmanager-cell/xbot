@@ -17,12 +17,14 @@ import {
   convertMedia, sniffExt, VOICE_EFFECTS, screenshotWebsite, fmtDuration,
 } from './downloaders.js';
 import { registerExtraCommands } from './extraCommands.js';
+import { registerMoreCommands } from './moreCommands.js';
 import { normalizePhone } from './phone.js';
 import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
+import { GROUP_FEATURES, SESSION_FEATURES, DEFAULT_BAD_WORDS, groupToggle, sessionToggle, recordAnalytics, analyticsSnapshot, parseWhen, autoBackupSettings } from './automation.js';
 
 const STARTED_AT = Date.now();
 const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: false, antidelete: true };
-const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'Owner'];
+const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'RPG', 'Canvas', 'Islamic', 'Sticker', 'Download', 'Automation', 'Owner'];
 export { CATEGORIES };
 
 // Ephemeral in-memory state only (live games, stopwatch). Warnings, settings,
@@ -45,7 +47,9 @@ function setting(ctx, key, fallback) {
   const snake = key.replace(/[A-Z]/g, c => `_${c.toLowerCase()}`);
   return s[key] ?? s[snake] ?? DEFAULTS[snake] ?? DEFAULTS[key] ?? fallback;
 }
-const botName = ctx => setting(ctx, 'botName', 'XBOT');
+const sessionBranding = ctx => (ctx.session?.id
+  ? (setting(ctx, 'sessionBranding', {}) || {})[ctx.session.id] || {} : {});
+const botName = ctx => sessionBranding(ctx).bot_name || setting(ctx, 'botName', 'XBOT');
 const prefixOf = ctx => ctx.prefix || setting(ctx, 'prefix', '.');
 const isGroup = ctx => String(ctx.jid || '').endsWith('@g.us');
 
@@ -315,7 +319,7 @@ const inCategory = cat => COMMANDS.filter(c => c.category === cat);
 const CATEGORY_ICONS = { General:'🌐', AI:'🤖', Group:'👥', Media:'🎬', 'Fun & Games':'🎮',
   Tools:'🛠️', Converters:'🔄', Math:'🧮', Clocks:'🕐', 'Search & Info':'🔎', Sports:'⚽',
   Anime:'🌸', 'Text Effects':'✨', Logo:'🎨', Education:'🎓', Religion:'🕌', Health:'❤️',
-  Finance:'💰', Science:'🔬', Geography:'🌍', Owner:'👑' };
+  Finance:'💰', Science:'🔬', Geography:'🌍', RPG:'⚔️', Canvas:'🖼️', Islamic:'☪️', Sticker:'🏷️', Download:'⬇️', Automation:'🛡️', Owner:'👑' };
 export function categoryMenu(ctx, cat) {
   const p = prefixOf(ctx);
   // Vertical: one command per line (.ask / .ai / .roast), never horizontal dots.
@@ -360,7 +364,9 @@ export function mainMenu(ctx) {
   ].join('\n');
 }
 let menuImageCache;
-function menuImage() {
+function menuImage(ctx) {
+  const custom = ctx ? sessionBranding(ctx).menu_image_b64 : null;
+  if (custom) { try { return Buffer.from(custom, 'base64'); } catch { /* fall through */ } }
   if (menuImageCache === undefined) {
     try { const a = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets'); menuImageCache = fs.existsSync(path.join(a, 'xbot.webp.b64')) ? Buffer.from(fs.readFileSync(path.join(a, 'xbot.webp.b64'), 'utf8'), 'base64') : fs.readFileSync(path.join(a, 'xbot.webp')); }
     catch { menuImageCache = null; }
@@ -391,7 +397,7 @@ export function menuListContent(ctx) {
 // Menu as XBOT image + INFO BOT caption, then the category list (main menu)
 // or Menu/Ping/Alive buttons (category menu). Forwarded-from-channel context.
 export async function sendMenu(ctx, text, { main = false } = {}) {
-  const img = menuImage();
+  const img = menuImage(ctx);
   const mentions = userPart(ctx.sender) ? [toJid(ctx.sender)] : undefined;
   if (main) {
     if (img) await sendRaw(ctx, { image: img, caption: text, mentions });
@@ -1694,7 +1700,7 @@ def('Tools', 'timer', 'Set a timer (max 60 minutes)', 'timer <minutes> [label]',
   const label = ctx.args.slice(1).join(' ') || 'Timer';
   setTimeout(() => { reply(ctx, `⏰ ${label}: time is up!`).catch(() => {}); }, mins * 60000);
   return reply(ctx, `⏱️ ${label} set for ${mins} minute(s).`);
-}, ['remind']);
+});
 def('Tools', 'stopwatch', 'Start/stop a stopwatch', 'stopwatch start|stop', ctx => {
   const key = gameKey(ctx);
   const action = (ctx.args[0] || '').toLowerCase();
@@ -2134,11 +2140,83 @@ def('Owner', 'setprefix', 'Change the command prefix', 'setprefix <prefix>', asy
   ctx.prefix = next;
   return reply(ctx, `✅ Prefix changed to ${next}\nTry ${next}menu`);
 });
-def('Owner', 'setbotname', 'Change the bot name', 'setbotname <name>', async ctx => {
+def('Owner', 'setbotname', 'Change your bot name (this number)', 'setbotname <name>', async ctx => {
   if (!(await requireOwner(ctx))) return;
-  if (!ctx.argText) return usage(ctx, 'setbotname <name>');
-  await saveSetting(ctx, 'bot_name', ctx.argText.slice(0, 40));
-  return reply(ctx, `✅ Bot name changed to ${ctx.argText.slice(0, 40)}`);
+  if (!ctx.argText) return reply(ctx, `Bot name: ${botName(ctx)}\nUsage: ${prefixOf(ctx)}setbotname <name>`);
+  const name = ctx.argText.slice(0, 40);
+  if (ctx.session?.id) {
+    const all = { ...(setting(ctx, 'sessionBranding', {}) || {}) };
+    all[ctx.session.id] = { ...(all[ctx.session.id] || {}), bot_name: name };
+    await saveSetting(ctx, 'session_branding', all);
+  } else {
+    await saveSetting(ctx, 'bot_name', name);
+  }
+  ctx.sock.updateProfileName?.(name).catch(() => {});
+  return reply(ctx, `✅ Bot name changed to ${name} for this number.`);
+});
+def('Owner', 'resetbotname', 'Reset bot name to XBOT (this number)', 'resetbotname', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (ctx.session?.id) {
+    const all = { ...(setting(ctx, 'sessionBranding', {}) || {}) };
+    if (all[ctx.session.id]) delete all[ctx.session.id].bot_name;
+    await saveSetting(ctx, 'session_branding', all);
+  } else {
+    await saveSetting(ctx, 'bot_name', 'XBOT');
+  }
+  ctx.sock.updateProfileName?.('XBOT').catch(() => {});
+  return reply(ctx, '✅ Bot name reset to XBOT.');
+});
+def('Owner', 'setbotimage', 'Set bot menu/profile image from a quoted image (this number)', 'setbotimage (quote an image)', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const buf = await quotedBuffer(ctx, ['imageMessage'], 'Quote an image, then send .setbotimage');
+  if (!buf) return;
+  try {
+    const sharp = (await import('sharp')).default;
+    const webp = await sharp(buf).resize(512, 512, { fit: 'cover' }).webp({ quality: 82 }).toBuffer();
+    if (ctx.session?.id) {
+      const all = { ...(setting(ctx, 'sessionBranding', {}) || {}) };
+      all[ctx.session.id] = { ...(all[ctx.session.id] || {}), menu_image_b64: webp.toString('base64') };
+      await saveSetting(ctx, 'session_branding', all);
+    } else {
+      await saveSetting(ctx, 'menu_image_b64', webp.toString('base64'));
+    }
+    await ctx.sock.updateProfilePicture?.(ctx.sock.user.id, webp).catch(() => {});
+    return reply(ctx, '✅ Bot image updated for this number (menu + profile).');
+  } catch { return fail(ctx, 'Could not set that image. Try another image.'); }
+});
+def('Owner', 'botimage', 'Show current bot menu image', 'botimage', async ctx => {
+  const img = menuImage(ctx);
+  if (!img) return fail(ctx, 'No bot image set.');
+  return send(ctx, { image: img, caption: `${botName(ctx)} image` });
+});
+def('Owner', 'resetbotimage', 'Reset bot image to default XBOT (this number)', 'resetbotimage', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (ctx.session?.id) {
+    const all = { ...(setting(ctx, 'sessionBranding', {}) || {}) };
+    if (all[ctx.session.id]) delete all[ctx.session.id].menu_image_b64;
+    await saveSetting(ctx, 'session_branding', all);
+  } else {
+    await saveSetting(ctx, 'menu_image_b64', null);
+  }
+  return reply(ctx, '✅ Bot image reset to default XBOT.');
+});
+def('Automation', 'modaction', 'Moderation action for violations: warn/delete/kick (bot owner only)', 'modaction warn|delete|kick', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const wanted = (ctx.args[0] || '').toLowerCase();
+  const current = ctx.session?.id
+    ? (setting(ctx, 'sessionModerationAction', {}) || {})[ctx.session.id] || 'warn'
+    : setting(ctx, 'moderationAction', 'warn');
+  if (!['warn', 'delete', 'kick'].includes(wanted)) {
+    return reply(ctx, `Moderation action: ${current}\n𖣘 ➤ warn — delete + warn, auto-kick at warn limit\n𖣘 ➤ delete — delete only\n𖣘 ➤ kick — delete + kick immediately\nUsage: ${prefixOf(ctx)}modaction warn|delete|kick`);
+  }
+  if (ctx.session?.id) {
+    const all = { ...(setting(ctx, 'sessionModerationAction', {}) || {}) };
+    all[ctx.session.id] = wanted;
+    await saveSetting(ctx, 'session_moderation_action', all);
+  } else {
+    await saveSetting(ctx, 'moderation_action', wanted);
+  }
+  return reply(ctx, `✅ Moderation action: ${wanted} for this bot.`);
 });
 def('Owner', 'settings', 'Show current settings (secrets hidden)', 'settings', async ctx => {
   if (!(await requireOwner(ctx))) return;
@@ -2293,11 +2371,333 @@ def('Owner', 'backup', 'Send settings as JSON (secrets hidden)', 'backup', async
   return reply(ctx, `Settings backup:\n${JSON.stringify(safe, null, 2).slice(0, 3500)}`);
 });
 
+// ---------- Automation: anti + auto features ----------
+// Group toggles are per-group, session toggles per connected number.
+// All persist in Supabase xbot_settings. Defaults OFF except antidelete.
+const onOffArg = ctx => {
+  const arg = (ctx.args[0] || '').toLowerCase();
+  return ['on', 'off'].includes(arg) ? arg === 'on' : null;
+};
+for (const f of GROUP_FEATURES) {
+  if (['welcome', 'goodbye', 'antilink'].includes(f.name)) continue; // already in Group
+  def('Automation', f.name, `${f.desc} (this group)`, `${f.name} on|off`, async ctx => {
+    if (!(await requireAdmin(ctx, { botAdmin: false }))) return;
+    const value = onOffArg(ctx);
+    if (value === null) {
+      return reply(ctx, `${f.label}: ${groupToggle(ctx.settings, f.name, ctx.jid) ? 'ON' : 'OFF'}\n${f.desc}.\nUsage: ${prefixOf(ctx)}${f.name} on|off`);
+    }
+    await setGroupToggle(ctx, f.name, value);
+    return reply(ctx, `✅ ${f.label}: ${value ? 'ON' : 'OFF'} for this group.`);
+  });
+}
+async function saveSessionToggle(ctx, name, value) {
+  const sid = ctx.session?.id;
+  if (sid) {
+    const all = { ...(setting(ctx, 'sessionToggles', {}) || {}) };
+    all[sid] = { ...(all[sid] || {}), [name]: value };
+    await saveSetting(ctx, 'session_toggles', all);
+  } else {
+    await saveSetting(ctx, name, value);
+  }
+}
+for (const f of SESSION_FEATURES) {
+  if (['antidelete', 'autoread'].includes(f.name)) continue; // already in Owner
+  def('Automation', f.name, `${f.desc} (this number)`, `${f.name} on|off`, async ctx => {
+    if (!(await requireOwner(ctx))) return;
+    const value = onOffArg(ctx);
+    if (value === null) {
+      return reply(ctx, `${f.label}: ${sessionToggle(ctx.settings, ctx.session?.id, f.name) ? 'ON' : 'OFF'}\n${f.desc}.\nUsage: ${prefixOf(ctx)}${f.name} on|off`);
+    }
+    await saveSessionToggle(ctx, f.name, value);
+    if (f.name === 'autopresence' && value) ctx.sock.sendPresenceUpdate?.('available').catch(() => {});
+    if (f.name === 'autobio' && value) {
+      const tpl = setting(ctx, 'autoBioText', 'XBOT • Online • {date}');
+      const date = new Intl.DateTimeFormat('en-GB', { timeZone: setting(ctx, 'timezone'), day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date());
+      ctx.sock.updateProfileStatus?.(tpl.replaceAll('{date}', date).slice(0, 139)).catch(() => {});
+    }
+    return reply(ctx, `✅ ${f.label}: ${value ? 'ON' : 'OFF'} for this number.`);
+  });
+}
+def('Automation', 'antifeatures', 'Show anti features status for this group', 'antifeatures', async ctx => {
+  if (!isGroup(ctx)) return fail(ctx, 'This command works in a group only.');
+  const p = prefixOf(ctx);
+  const rows = GROUP_FEATURES.filter(f => f.name.startsWith('anti'))
+    .map(f => `𖣘 ➤ ${p}${f.name} — ${groupToggle(ctx.settings, f.name, ctx.jid) ? 'ON' : 'OFF'}`);
+  return reply(ctx, treeBox('🛡️ ANTI FEATURES', rows));
+});
+def('Automation', 'autofeatures', 'Show auto features status for this number/group', 'autofeatures', async ctx => {
+  const p = prefixOf(ctx);
+  const rows = [
+    ...SESSION_FEATURES.map(f => `𖣘 ➤ ${p}${f.name} — ${sessionToggle(ctx.settings, ctx.session?.id, f.name) ? 'ON' : 'OFF'}`),
+    ...(isGroup(ctx) ? GROUP_FEATURES.filter(f => !f.name.startsWith('anti'))
+      .map(f => `𖣘 ➤ ${p}${f.name} — ${groupToggle(ctx.settings, f.name, ctx.jid) ? 'ON' : 'OFF'}`) : []),
+  ];
+  return reply(ctx, treeBox('🤖 AUTO FEATURES', rows));
+});
+const badWordsOf = ctx => (Array.isArray(setting(ctx, 'badWords')) && setting(ctx, 'badWords').length
+  ? setting(ctx, 'badWords') : DEFAULT_BAD_WORDS);
+def('Automation', 'badwords', 'List banned words for anti-bad-word', 'badwords', ctx =>
+  reply(ctx, treeBox('🚫 BAD WORDS', badWordsOf(ctx).map(w => `𖣘 ➤ ${w}`))));
+def('Automation', 'addbadword', 'Add a banned word', 'addbadword <word>', async ctx => {
+  if (isGroup(ctx) ? !(await requireAdmin(ctx, { botAdmin: false })) : !(await requireOwner(ctx))) return;
+  const word = ctx.argText.toLowerCase().trim();
+  if (!word) return usage(ctx, 'addbadword <word>');
+  const words = [...new Set([...badWordsOf(ctx), word])];
+  await saveSetting(ctx, 'bad_words', words);
+  return reply(ctx, `✅ Banned word added: ${word}`);
+});
+def('Automation', 'delbadword', 'Remove a banned word', 'delbadword <word>', async ctx => {
+  if (isGroup(ctx) ? !(await requireAdmin(ctx, { botAdmin: false })) : !(await requireOwner(ctx))) return;
+  const word = ctx.argText.toLowerCase().trim();
+  if (!word) return usage(ctx, 'delbadword <word>');
+  await saveSetting(ctx, 'bad_words', badWordsOf(ctx).filter(w => w !== word));
+  return reply(ctx, `✅ Banned word removed: ${word}`);
+});
+def('Automation', 'clearbadwords', 'Clear all banned words', 'clearbadwords', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  await saveSetting(ctx, 'bad_words', []);
+  return reply(ctx, '✅ Banned words cleared. Defaults return when the list is empty.');
+});
+def('Automation', 'warnlimit', 'Show or set warnings before auto-kick', 'warnlimit [number]', async ctx => {
+  const n = Number(ctx.args[0]);
+  if (!ctx.args[0]) return reply(ctx, `Warn limit: ${Number(setting(ctx, 'warnLimit', 3)) || 3} warnings = auto-kick.\nUsage: ${prefixOf(ctx)}warnlimit <number>`);
+  if (isGroup(ctx) ? !(await requireAdmin(ctx, { botAdmin: false })) : !(await requireOwner(ctx))) return;
+  if (!Number.isInteger(n) || n < 1 || n > 10) return usage(ctx, 'warnlimit <1-10>');
+  await saveSetting(ctx, 'warn_limit', n);
+  return reply(ctx, `✅ Warn limit: ${n} warnings = auto-kick.`);
+});
+def('Automation', 'warnlist', 'List warned members in this group', 'warnlist', async ctx => {
+  if (!isGroup(ctx)) return fail(ctx, 'This command works in a group only.');
+  const warnings = setting(ctx, 'warnings', {}) || {};
+  const rows = Object.entries(warnings)
+    .filter(([k]) => k.startsWith(`${ctx.jid}:`))
+    .map(([k, v]) => `𖣘 ➤ @${userPart(k.split(':').slice(1).join(':'))} — ${v} warning(s)`);
+  return reply(ctx, rows.length ? treeBox('⚠️ WARNED MEMBERS', rows) : 'No warned members in this group.');
+});
+for (const [name, key, label] of [['setwelcome', 'group_welcome_text', 'Welcome'], ['setgoodbye', 'group_goodbye_text', 'Goodbye']]) {
+  def('Automation', name, `Set custom ${label.toLowerCase()} message ({user} {group})`, `${name} <text>`, async ctx => {
+    if (!(await requireAdmin(ctx, { botAdmin: false }))) return;
+    if (!ctx.argText) {
+      const current = (setting(ctx, key, {}) || {})[ctx.jid];
+      return reply(ctx, `${label} message: ${current || '(default)'}\nUsage: ${prefixOf(ctx)}${name} Welcome {user} to {group}!`);
+    }
+    const map = { ...(setting(ctx, key, {}) || {}), [ctx.jid]: ctx.argText.slice(0, 500) };
+    await saveSetting(ctx, key, map);
+    return reply(ctx, `✅ ${label} message saved.`);
+  });
+}
+for (const [name, key, label, defVal] of [
+  ['floodlimit', 'flood_limit', 'Flood limit (messages per 10s)', 8],
+  ['spamlimit', 'spam_limit', 'Spam limit (same message repeats)', 3],
+  ['taglimit', 'tag_limit', 'Tag limit (mentions per message)', 5],
+]) {
+  def('Automation', name, `Show or set ${label.toLowerCase()}`, `${name} [number]`, async ctx => {
+    const n = Number(ctx.args[0]);
+    if (!ctx.args[0]) return reply(ctx, `${label}: ${Number(setting(ctx, key, defVal)) || defVal}\nUsage: ${prefixOf(ctx)}${name} <number>`);
+    if (isGroup(ctx) ? !(await requireAdmin(ctx, { botAdmin: false })) : !(await requireOwner(ctx))) return;
+    if (!Number.isInteger(n) || n < 2 || n > 100) return usage(ctx, `${name} <2-100>`);
+    await saveSetting(ctx, key, n);
+    return reply(ctx, `✅ ${label}: ${n}`);
+  });
+}
+def('Automation', 'reactemoji', 'Show or set auto-react emoji', 'reactemoji [emoji]', async ctx => {
+  if (!ctx.argText) return reply(ctx, `Auto-react emoji: ${setting(ctx, 'autoreactEmoji', '❤️')}\nUsage: ${prefixOf(ctx)}reactemoji 🔥`);
+  if (!(await requireOwner(ctx))) return;
+  await saveSetting(ctx, 'autoreact_emoji', ctx.argText.slice(0, 8));
+  return reply(ctx, `✅ Auto-react emoji: ${ctx.argText.slice(0, 8)}`);
+});
+def('Automation', 'setaway', 'Set away text for anti-private / auto-reply', 'setaway <text>', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (!ctx.argText) return reply(ctx, `Away text: ${setting(ctx, 'awayText', '(default)')}\nUsage: ${prefixOf(ctx)}setaway <text>`);
+  await saveSetting(ctx, 'away_text', ctx.argText.slice(0, 500));
+  return reply(ctx, '✅ Away text saved.');
+});
+// Scheduled messages + reminders (Supabase, survive restart/service move)
+async function addJob(ctx, key, label) {
+  const parsed = parseWhen(ctx.argText);
+  if (!parsed || !parsed.rest) return usage(ctx, `${key === 'reminders' ? 'remind' : 'schedule'} 10m <text>  or  ${key === 'reminders' ? 'remind' : 'schedule'} 18:30 <text>`);
+  const jobs = [...(setting(ctx, key, []) || [])];
+  if (jobs.filter(j => j.jid === ctx.jid).length >= 20) return fail(ctx, 'Too many pending items for this chat (max 20).');
+  const job = {
+    id: `job_${crypto.randomBytes(6).toString('hex')}`,
+    session_id: ctx.session?.id || null, jid: ctx.jid, text: parsed.rest.slice(0, 1000),
+    at: parsed.at, created_by: ctx.sender, created_at: new Date().toISOString(),
+  };
+  jobs.push(job);
+  await saveSetting(ctx, key, jobs);
+  const when = new Date(parsed.at).toLocaleString('en-GB', { timeZone: setting(ctx, 'timezone') });
+  return reply(ctx, `✅ ${label} set for ${when}.\nID: ${job.id}`);
+}
+def('Automation', 'schedule', 'Schedule a message to this chat', 'schedule 10m|18:30 <text>', ctx => addJob(ctx, 'scheduled_messages', 'Scheduled message'));
+def('Automation', 'remind', 'Set a reminder in this chat', 'remind 10m|18:30 <text>', ctx => addJob(ctx, 'reminders', 'Reminder'));
+for (const [name, key, label] of [['schedules', 'scheduled_messages', 'Scheduled'], ['reminders', 'reminders', 'Reminders']]) {
+  def('Automation', name, `List pending ${label.toLowerCase()} for this chat`, name, ctx => {
+    const jobs = (setting(ctx, key, []) || []).filter(j => j.jid === ctx.jid);
+    if (!jobs.length) return reply(ctx, `No pending ${label.toLowerCase()} in this chat.`);
+    const rows = jobs.map(j => `𖣘 ➤ ${new Date(j.at).toLocaleString('en-GB', { timeZone: setting(ctx, 'timezone') })} — ${j.text}\n     ${j.id}`);
+    return reply(ctx, treeBox(`🕐 ${label.toUpperCase()}`, rows));
+  });
+}
+for (const [name, key, label] of [['unschedule', 'scheduled_messages', 'Scheduled message'], ['cancelreminder', 'reminders', 'Reminder']]) {
+  def('Automation', name, `Cancel a ${label.toLowerCase()} by ID`, `${name} <id>`, async ctx => {
+    const id = (ctx.args[0] || '').trim();
+    if (!id) return usage(ctx, `${name} <id>`);
+    const jobs = setting(ctx, key, []) || [];
+    const next = jobs.filter(j => !(j.id === id && (j.jid === ctx.jid || isOwner(ctx))));
+    if (next.length === jobs.length) return fail(ctx, 'No such item in this chat.');
+    await saveSetting(ctx, key, next);
+    return reply(ctx, `✅ ${label} cancelled.`);
+  });
+}
+def('Automation', 'analytics', 'Bot analytics counters (owner)', 'analytics', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const data = analyticsSnapshot(ctx.settings || {});
+  const rows = Object.entries(data).sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => `𖣘 ➤ ${k} — ${v}`);
+  return reply(ctx, treeBox('📊 ANALYTICS', rows.length ? rows : ['𖣘 ➤ No activity recorded yet.']));
+});
+def('Automation', 'modstats', 'Group moderation statistics', 'modstats', async ctx => {
+  if (!isGroup(ctx)) return fail(ctx, 'This command works in a group only.');
+  const data = analyticsSnapshot(ctx.settings || {});
+  const warnings = Object.entries(setting(ctx, 'warnings', {}) || {})
+    .filter(([k]) => k.startsWith(`${ctx.jid}:`)).length;
+  const active = GROUP_FEATURES.filter(f => groupToggle(ctx.settings, f.name, ctx.jid)).length;
+  return reply(ctx, treeBox('🛡️ MODERATION', [
+    `𖣘 ➤ Active anti/auto features — ${active}/${GROUP_FEATURES.length}`,
+    `𖣘 ➤ Warned members — ${warnings}`,
+    `𖣘 ➤ Violations deleted — ${data.violations || 0}`,
+    `𖣘 ➤ Warnings given — ${data.warns || 0}`,
+    `𖣘 ➤ Auto-kicks — ${data.kicks || 0}`,
+  ]));
+});
+def('Automation', 'backupnow', 'Back up settings to Supabase now (owner)', 'backupnow', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  if (ctx.store?.setSetting) {
+    ctx.store.settings = ctx.settings;
+    const backup = await autoBackupSettings(ctx.store, { force: true });
+    return reply(ctx, `✅ Settings backed up to Supabase at ${backup.at}.`);
+  }
+  return fail(ctx, 'Backup needs the platform store (Supabase).');
+});
+def('Automation', 'lastbackup', 'Show last automatic settings backup', 'lastbackup', async ctx => {
+  if (!(await requireOwner(ctx))) return;
+  const backup = setting(ctx, 'settingsBackup');
+  return reply(ctx, backup?.at
+    ? `Last settings backup: ${backup.at}\nKeys saved: ${Object.keys(backup.settings || {}).length}`
+    : 'No settings backup yet. Auto-backup runs daily, or use .backupnow');
+});
+
+// ---------- Group mass-admin (safeguarded) ----------
+const protectedJids = (ctx, meta) => new Set([
+  userPart(ctx.sock?.user?.id), userPart(ctx.sender),
+  userPart(setting(ctx, 'ownerNumber')), userPart(ctx.session?.number),
+  ...(setting(ctx, 'ownerNumbers', []) || []).map(userPart),
+  ...(meta?.participants || []).filter(p => p.admin).map(p => userPart(p.id)),
+].filter(Boolean));
+async function massRemove(ctx, targets, label) {
+  const meta = await requireAdmin(ctx);
+  if (!meta) return;
+  const keep = protectedJids(ctx, meta);
+  const victims = (meta.participants || [])
+    .map(p => p.id)
+    .filter(jid => targets(jid) && !keep.has(userPart(jid)));
+  if (!victims.length) return reply(ctx, `No removable members matched ${label}. Admins/owner/bot are always protected.`);
+  let removed = 0;
+  for (let i = 0; i < victims.length; i += 20) {
+    const batch = victims.slice(i, i + 20);
+    try { await ctx.sock.groupParticipantsUpdate(ctx.jid, batch, 'remove'); removed += batch.length; }
+    catch { /* keep going with next batch */ }
+  }
+  recordAnalytics('kicks', removed);
+  return reply(ctx, `✅ Removed ${removed}/${victims.length} member(s) ${label}. Admins/owner/bot were protected.`);
+}
+def('Group', 'kickall', 'Remove all non-admin members (confirm required)', 'kickall confirm', async ctx => {
+  if ((ctx.args[0] || '').toLowerCase() !== 'confirm') {
+    return reply(ctx, `⚠️ This removes every non-admin member.\nType: ${prefixOf(ctx)}kickall confirm`);
+  }
+  return massRemove(ctx, () => true, '(all non-admins)');
+});
+def('Group', 'kickcountry', 'Remove members of one country code (confirm required)', 'kickcountry <code> confirm', async ctx => {
+  const code = (ctx.args[0] || '').replace(/\D/g, '');
+  if (!code || code.length > 4) return usage(ctx, 'kickcountry 254 confirm');
+  if ((ctx.args[1] || '').toLowerCase() !== 'confirm') {
+    return reply(ctx, `⚠️ This removes every +${code} non-admin member.\nType: ${prefixOf(ctx)}kickcountry ${code} confirm`);
+  }
+  return massRemove(ctx, jid => userPart(jid).startsWith(code), `(+${code})`);
+});
+for (const [name, action, label] of [['promoteall', 'promote', 'promoted'], ['demoteall', 'demote', 'demoted']]) {
+  def('Group', name, `${action === 'promote' ? 'Make all members admins' : 'Remove admin from all admins'} (confirm required)`, `${name} confirm`, async ctx => {
+    if ((ctx.args[0] || '').toLowerCase() !== 'confirm') {
+      return reply(ctx, `⚠️ Type: ${prefixOf(ctx)}${name} confirm`);
+    }
+    const meta = await requireAdmin(ctx);
+    if (!meta) return;
+    const keep = protectedJids(ctx, meta);
+    const targets = (meta.participants || [])
+      .filter(p => (action === 'promote' ? !p.admin : p.admin === 'admin'))
+      .map(p => p.id)
+      .filter(jid => action === 'promote' ? userPart(jid) !== userPart(ctx.sock?.user?.id) : !keep.has(userPart(jid)));
+    if (!targets.length) return reply(ctx, 'Nobody to change.');
+    let done = 0;
+    for (let i = 0; i < targets.length; i += 20) {
+      try { await ctx.sock.groupParticipantsUpdate(ctx.jid, targets.slice(i, i + 20), action); done += Math.min(20, targets.length - i); }
+      catch { /* next batch */ }
+    }
+    return reply(ctx, `✅ ${done}/${targets.length} member(s) ${label}.`);
+  });
+}
+def('Group', 'pending', 'List pending join requests', 'pending', async ctx => {
+  if (!(await requireAdmin(ctx, { botAdmin: false }))) return;
+  if (typeof ctx.sock.groupRequestParticipantsList !== 'function') return fail(ctx, 'Join requests are unavailable on this session.');
+  const list = await ctx.sock.groupRequestParticipantsList(ctx.jid).catch(() => []);
+  if (!list?.length) return reply(ctx, 'No pending join requests.');
+  return reply(ctx, treeBox('📥 JOIN REQUESTS', list.slice(0, 30).map(r => `𖣘 ➤ +${userPart(r.jid || r.id)}`)));
+});
+for (const [name, action, label] of [['approveall', 'approve', 'approved'], ['rejectall', 'reject', 'rejected']]) {
+  def('Group', name, `${action === 'approve' ? 'Approve' : 'Reject'} all pending join requests`, name, async ctx => {
+    if (!(await requireAdmin(ctx))) return;
+    if (typeof ctx.sock.groupRequestParticipantsList !== 'function'
+      || typeof ctx.sock.groupRequestParticipantsUpdate !== 'function') {
+      return fail(ctx, 'Join requests are unavailable on this session.');
+    }
+    const list = await ctx.sock.groupRequestParticipantsList(ctx.jid).catch(() => []);
+    const jids = (list || []).map(r => r.jid || r.id).filter(Boolean);
+    if (!jids.length) return reply(ctx, 'No pending join requests.');
+    await ctx.sock.groupRequestParticipantsUpdate(ctx.jid, jids, action).catch(() => {});
+    return reply(ctx, `✅ ${jids.length} join request(s) ${label}.`);
+  });
+}
+def('Group', 'groupsettings', 'Show this group anti/auto settings', 'groupsettings', async ctx => {
+  if (!isGroup(ctx)) return fail(ctx, 'This command works in a group only.');
+  const p = prefixOf(ctx);
+  const rows = GROUP_FEATURES.map(f =>
+    `𖣘 ➤ ${p}${f.name} — ${groupToggle(ctx.settings, f.name, ctx.jid) ? 'ON' : 'OFF'}`);
+  return reply(ctx, treeBox('⚙️ GROUP SETTINGS', rows));
+});
+def('Group', 'setrules', 'Set group rules text', 'setrules <text>', async ctx => {
+  if (!(await requireAdmin(ctx, { botAdmin: false }))) return;
+  if (!ctx.argText) return usage(ctx, 'setrules <text>');
+  const map = { ...(setting(ctx, 'groupRules', {}) || {}), [ctx.jid]: ctx.argText.slice(0, 1000) };
+  await saveSetting(ctx, 'group_rules', map);
+  return reply(ctx, '✅ Group rules saved. Members: .rules');
+});
+def('Group', 'rules', 'Show group rules', 'rules', ctx => {
+  if (!isGroup(ctx)) return fail(ctx, 'This command works in a group only.');
+  const rules = (setting(ctx, 'groupRules', {}) || {})[ctx.jid];
+  return reply(ctx, rules ? `📜 Group rules:\n${rules}` : 'No rules set yet. Admin: .setrules <text>');
+});
+
+
 // ---------- extra categories (Sports/Anime/Text Effects/Logo/Education/
 // Religion/Health/Finance/Science/Geography) ----------
 registerExtraCommands(def, {
   reply, usage, fail, box, pick, randInt, fmtNum, fetchJson, api, hashCode,
   sendImage: (ctx, buffer, caption) => send(ctx, { image: buffer, caption }),
+});
+registerMoreCommands(def, {
+  reply, usage, fail, box, treeBox, pick, randInt, fetchJson, fetchText, api,
+  send, quotedBuffer, setting, saveSetting, userPart, targetsOf, askGroq,
+  sendDownload, safeHttpUrl, hostOf,
 });
 
 // ---------- dispatcher ----------
@@ -2342,8 +2742,18 @@ export async function handleCommand(ctx) {
       return true;
     }
   }
-  if (setting(ctx, 'autoread') && typeof ctx.sock.readMessages === 'function' && ctx.msg?.key) {
+  recordAnalytics('commands');
+  const sid = ctx.session?.id;
+  if (sessionToggle(ctx.settings, sid, 'autoread') && typeof ctx.sock.readMessages === 'function' && ctx.msg?.key) {
     ctx.sock.readMessages([ctx.msg.key]).catch(() => {});
+  }
+  if (sessionToggle(ctx.settings, sid, 'autorecording')) {
+    ctx.sock.sendPresenceUpdate?.('recording', ctx.jid).catch(() => {});
+  } else if (sessionToggle(ctx.settings, sid, 'autotyping')) {
+    ctx.sock.sendPresenceUpdate?.('composing', ctx.jid).catch(() => {});
+  }
+  if (sessionToggle(ctx.settings, sid, 'autoreact') && !ctx.msg?.key?.fromMe && ctx.msg?.key) {
+    ctx.sock.sendMessage(ctx.jid, { react: { text: setting(ctx, 'autoreactEmoji', '❤️'), key: ctx.msg.key } }).catch(() => {});
   }
 
   try {

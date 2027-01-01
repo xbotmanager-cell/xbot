@@ -1,6 +1,6 @@
 # XBOT Platform
 
-WhatsApp bot platform: multi-session Baileys bot (621 commands) + pairing website
+WhatsApp bot platform: multi-session Baileys bot (1004 commands) + pairing website
 (xbot.lupinverse.site) in Swahili, monochrome xmonitor style.
 
 ## How it works
@@ -52,6 +52,22 @@ WhatsApp bot platform: multi-session Baileys bot (621 commands) + pairing websit
   card in chat (WhatsApp Android renders it; iOS/Web do not). `.ttt` also
   plays with number buttons/text in chat as fallback. `.games` lists them.
   Live rendering unproven until a real phone test.
+- Anti + auto automation (`src/automation.js`, toggles per group/session in
+  Supabase, run `sql/006_automation.sql` to seed defaults): antilink,
+  antisticker/image/video/audio/voice-note/document/GIF/contact/location/
+  poll/group-status/view-once/forward/bad-word/caps/long-text/spam/flood/
+  tag/mention/group-mention/join, antibug ON by default (invisible-char,
+  crash-text, executable bug files, mass-mention payloads: delete + kick
+  sender when bot is group admin). Violations delete + warn, repeat warnings
+  auto-kick at `.warnlimit`; bot owner (connected number) sets `.modaction
+  warn|delete|kick`. Auto: read/typing/recording/react/view-status/
+  react-status/bio/presence/reply, welcome/goodbye custom text, promote/
+  demote notify, anti-call, anti-private, scheduled messages, reminders,
+  daily settings auto-backup, analytics. Mass admin: `.kickall confirm`,
+  `.kickcountry <code> confirm` (admins/owner/bot protected). Connected user
+  can change bot name/image per session (`.setbotname`, `.setbotimage`,
+  stored Supabase `session_branding`). 1004 commands incl. RPG (persistent
+  profiles), Canvas/photo editing, Islamic, Sticker, Download categories.
 - Admin panel on website: users, sessions, payments, bundles, trial, referral, settings, channels.
 - Bot replies English, website Swahili. Nothing hardcoded: defaults in
   `src/config.js`, real settings in Supabase `xbot_settings`.

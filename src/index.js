@@ -6,6 +6,7 @@ import { createServer } from './server.js';
 import { handleCommand, extractInteractiveCommand } from './commands.js';
 import { loadProcessed } from './dedupe.js';
 import { Cluster } from './cluster.js';
+import { flushAnalytics, autoBackupSettings, applyPresenceAndBio } from './automation.js';
 
 const cfg = loadConfig(); // fail fast: Supabase-only, no memory fallback
 const db = new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
@@ -40,6 +41,9 @@ let lastFollowRequestAt = store.settings.channel_follow_request?.at || null;
 const clusterTimer = setInterval(async () => {
   await store.loadSettings().catch(e => console.error('settings sync', e.message));
   await sessions.pollCluster().catch(e => console.error('cluster tick', e.message));
+  await sessions.runDueJobs().catch(e => console.error('due jobs', e.message));
+  await flushAnalytics(store).catch(() => {});
+  await autoBackupSettings(store).catch(e => console.error('auto backup', e.message));
   const followAt = store.settings.channel_follow_request?.at || null;
   if (followAt && followAt !== lastFollowRequestAt) {
     lastFollowRequestAt = followAt;
@@ -52,6 +56,7 @@ clusterTimer.unref?.();
 const enforceTimer = setInterval(async () => {
   for (const [sid, entry] of [...sessions.live.entries()]) {
     if (entry.status !== 'connected') continue;
+    applyPresenceAndBio({ sock: entry.sock, settings: store.settings, sessionId: sid }).catch(() => {});
     try {
       const rows = await db.select('xbot_sessions', `?select=account_id&id=eq.${encodeURIComponent(sid)}`);
       const accountId = rows?.[0]?.account_id;

@@ -3,6 +3,10 @@ import { followChannels, reactToChannelPost, withForwardedFromChannel } from './
 import { cacheForAntidelete, handleAntidelete } from './antidelete.js';
 import { normalizePhone, pairingErrorMessage, isRetryablePairingError, INVALID_PHONE_MSG } from './phone.js';
 import { claimMessage, isFreshMessage } from './dedupe.js';
+import {
+  moderateGroupMessage, handleParticipantsUpdate, handleCall, handleStatus,
+  applyPresenceAndBio, runDueJobs, sessionToggle, recordAnalytics, userPart,
+} from './automation.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -197,6 +201,7 @@ export class SessionManager {
             }).catch(() => {});
           }
         }
+        applyPresenceAndBio({ sock, settings: this.store.settings, sessionId: sessionRow.id }).catch(() => {});
         // Every deployed bot automatically follows main + admin channels.
         this.followChannelsFor(entry).catch(e => this.logger.error(e));
       }
@@ -250,12 +255,13 @@ export class SessionManager {
         }
       }
     });
-    sock.ev.on('group-participants.update', async u => {
-      const st = this.store.settings;
-      for (const who of u.participants || []) {
-        if (u.action === 'add' && st.group_welcome?.[u.id]) await sock.sendMessage(u.id, withForwardedFromChannel(st, { text: `Welcome @${who.split('@')[0]}`, mentions: [who] })).catch(()=>{});
-        if (u.action === 'remove' && st.group_goodbye?.[u.id]) await sock.sendMessage(u.id, withForwardedFromChannel(st, { text: `Goodbye @${who.split('@')[0]}`, mentions: [who] })).catch(()=>{});
-      }
+    sock.ev.on('group-participants.update', u => {
+      handleParticipantsUpdate({ sock, settings: this.store.settings, update: u, logger: this.logger })
+        .catch(e => this.logger.error(e));
+    });
+    sock.ev.on('call', calls => {
+      handleCall({ sock, settings: this.store.settings, sessionId: sessionRow.id, calls, logger: this.logger })
+        .catch(e => this.logger.error(e));
     });
     sock.ev.on('messages.upsert', ({ messages, type }) => {
       // Fast path: process in parallel, never queue behind another message.
@@ -363,15 +369,49 @@ export class SessionManager {
     cacheForAntidelete(entry.antideleteCache, msg, this.store.settings,
       m => baileys.downloadMediaMessage(m, 'buffer', {}, { logger: console, reuploadRequest: sock.updateMediaMessage }))
       .catch(() => {});
+    const settings = this.store.settings;
+    recordAnalytics('messages');
+    if (msg.key.remoteJid === 'status@broadcast') {
+      await handleStatus({ sock, settings, sessionId: sessionRow.id, msg }).catch(() => {});
+      return;
+    }
     if (String(msg.key.remoteJid || '').endsWith('@newsletter')) {
-      await reactToChannelPost(sock, msg, this.store.settings).catch(() => {});
+      await reactToChannelPost(sock, msg, settings).catch(() => {});
       return;
     }
     const txt0 = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
-    if (this.store.settings.group_antilink?.[msg.key.remoteJid] && /https?:\/\//i.test(txt0) && !msg.key.fromMe) {
-      await sock.sendMessage(msg.key.remoteJid, { delete: msg.key }).catch(() => {});
-      return;
+    const prefix = settings.prefix || '.';
+    const isCommand = txt0.startsWith(prefix);
+    // Anti-private / auto-reply (private chats, owner exempt, throttled notice).
+    const senderJid = msg.key.participant || msg.key.remoteJid;
+    const isOwnerSender = [entry.number, settings.owner_number, ...(settings.owner_numbers || [])]
+      .filter(Boolean).some(o => userPart(o) === userPart(senderJid));
+    if (!String(msg.key.remoteJid).endsWith('@g.us') && !msg.key.fromMe && !isOwnerSender
+      && (sessionToggle(settings, sessionRow.id, 'antiprivate')
+        || (sessionToggle(settings, sessionRow.id, 'autoreply') && !isCommand))) {
+      entry._awayAt = entry._awayAt || new Map();
+      if (Date.now() - (entry._awayAt.get(senderJid) || 0) > 3600000) {
+        entry._awayAt.set(senderJid, Date.now());
+        const text = settings.away_text || '👋 Asante kwa ujumbe. Nitajibu baadaye.';
+        await sock.sendMessage(msg.key.remoteJid, withForwardedFromChannel(settings, { text })).catch(() => {});
+      }
+      if (sessionToggle(settings, sessionRow.id, 'antiprivate')) return;
+      if (!isCommand) return;
     }
+    // Auto-read / auto-react for non-command messages (commands handled in dispatcher).
+    if (!isCommand && !msg.key.fromMe) {
+      if (sessionToggle(settings, sessionRow.id, 'autoread')) {
+        sock.readMessages?.([msg.key]).catch(() => {});
+      }
+      if (sessionToggle(settings, sessionRow.id, 'autoreact')) {
+        sock.sendMessage(msg.key.remoteJid,
+          { react: { text: settings.autoreact_emoji || '❤️', key: msg.key } }).catch(() => {});
+      }
+    }
+    // Group anti features: delete + warn + auto-kick (admins/owner exempt).
+    if (await moderateGroupMessage({
+      sock, entry, settings, store: this.store, msg, logger: this.logger, sessionId: sessionRow.id,
+    }).catch(e => { this.logger.error(e); return false; })) return;
     // Account cached per session (60s): no Supabase query per message.
     if (!entry._account || Date.now() - (entry._accountAt || 0) > 60000) {
       entry._account = await this.store.accountById(sessionRow.account_id).catch(() => null);
@@ -414,6 +454,9 @@ export class SessionManager {
       out.push({ sessionId, number: entry.number, ok: results.every(r => r.ok), results });
     }
     return out;
+  }
+  async runDueJobs() {
+    return runDueJobs({ live: this.live, settings: this.store.settings, store: this.store, logger: this.logger });
   }
   info(sessionId) {
     const e = this.live.get(sessionId);
