@@ -37,7 +37,7 @@ function mockSock(overrides = {}) {
   return sock;
 }
 
-function makeCtx(text, { sock = mockSock(), settings = { prefix: '.', bot_name: 'XBOT' }, jid = USER, sender = USER, contextInfo, store, session, ...rest } = {}) {
+function makeCtx(text, { sock = mockSock(), settings = { prefix: '.', bot_name: 'XBOT', buttons_enabled: true }, jid = USER, sender = USER, contextInfo, store, session, ...rest } = {}) {
   const prefix = settings.prefix || '.';
   const [cmd, ...args] = text.startsWith(prefix) ? text.slice(prefix.length).trim().split(/\s+/) : [undefined];
   return {
@@ -324,7 +324,7 @@ test('owner commands: guard, setprefix persists, broadcast, restart guard', asyn
   assert.match(lastText(sock), /Prefix changed to !/);
 
   const sock2 = mockSock();
-  await handleCommand(makeCtx('!broadcast Hello groups', { sock: sock2, settings: { ...settings, prefix: '!' }, store }));
+  await handleCommand(makeCtx('!broadcast Hello groups', { sock: sock2, settings: { ...settings, prefix: '!', buttons_enabled: true }, store }));
   assert.ok(sock2.sent.some(s => s.jid === GROUP && s.content.interactive?.body === 'Hello groups' && buttonsOf(s.content).length));
   assert.match(lastText(sock2), /sent to 1\/1/);
 

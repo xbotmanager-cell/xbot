@@ -86,6 +86,7 @@ export async function handleAntidelete(sock, cache, msg, settings = {}, logger =
     `💬 Chat: ${isStatus(chatJid) ? 'Status' : chatJid.endsWith('@g.us') ? `Group ${chatJid}` : `@${userPart(chatJid)}`}`,
     entry ? `🕐 Sent: ${new Date(entry.at).toLocaleString('en-GB', { timeZone: settings.timezone || 'Africa/Dar_es_Salaam' })}` : '⚠️ Original was not cached (sent before bot connected).',
   ].join('\n');
+  const buttonsOn = settings.buttons_enabled === true || settings.buttonsEnabled === true;
   const buttons = [quick('menu', '📋 Menu'), quick('ping', '🏓 Ping'), quick('antidelete off', '🗑️ Antidelete off')];
   const footer = 'XBOT Antidelete';
   let content;
@@ -95,20 +96,23 @@ export async function handleAntidelete(sock, cache, msg, settings = {}, logger =
       documentMessage: 'document', stickerMessage: 'sticker' }[entry.media.type];
     if (kindKey === 'sticker' || kindKey === 'audio') {
       await sock.sendMessage(ownerJid, withForwardedFromChannel(settings,
-        { interactive: { body: caption, footer, nativeFlow: { buttons } }, mentions: [sender] })).catch(() => {});
+        buttonsOn ? { interactive: { body: caption, footer, nativeFlow: { buttons } }, mentions: [sender] }
+          : { text: caption, mentions: [sender] })).catch(() => {});
       content = { [kindKey]: entry.buffer, ...(kindKey === 'audio' ? { mimetype: entry.media.data.mimetype || 'audio/ogg; codecs=opus', ptt: Boolean(entry.media.data.ptt) } : {}) };
     } else {
-      content = { interactive: {
+      content = buttonsOn ? { interactive: {
         header: { [kindKey]: entry.buffer,
           ...(kindKey === 'document' ? { mimetype: entry.media.data.mimetype || 'application/octet-stream', fileName: entry.media.data.fileName || 'document' } : {}) },
         body: caption, footer, nativeFlow: { buttons },
-      }, mentions: [sender] };
+      }, mentions: [sender] }
+        : { [kindKey]: entry.buffer, caption, mentions: [sender],
+            ...(kindKey === 'document' ? { mimetype: entry.media.data.mimetype || 'application/octet-stream', fileName: entry.media.data.fileName || 'document' } : {}) };
     }
   } else {
-    content = { interactive: {
-      body: `${header}${entry?.text ? `\n\n${entry.text}` : entry?.media ? '\n\n(Media could not be downloaded before deletion.)' : ''}`,
-      footer, nativeFlow: { buttons },
-    }, mentions: [sender] };
+    const body = `${header}${entry?.text ? `\n\n${entry.text}` : entry?.media ? '\n\n(Media could not be downloaded before deletion.)' : ''}`;
+    content = buttonsOn
+      ? { interactive: { body, footer, nativeFlow: { buttons } }, mentions: [sender] }
+      : { text: body, mentions: [sender] };
   }
   try {
     await sock.sendMessage(ownerJid, withForwardedFromChannel(settings, content));

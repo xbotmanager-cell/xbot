@@ -14,11 +14,11 @@ WhatsApp bot platform: multi-session Baileys bot (369 commands) + pairing websit
 - After payment: 3D receipt page (tilt + foil), paid number remembered on the
   account (`paid_number`, run `sql/002_paid_number.sql` on existing DB) and
   prefilled next time; account also recoverable by that number.
-- Buttons (Baileys 7.3.0 nativeFlow): `.menu` sends XBOT image + INFO BOT
-  caption, then a list to choose a category menu, with Ping/Alive below.
-  EVERY command reply carries relevant buttons: Menu/Ping/Alive, category
-  menu, repeat (dice/joke/...), Open link + Copy link for links, Copy for
-  codes (uuid/password/hash). Tapping a button/list row runs that command.
+- Buttons mode OFF by default (Baileys 7.3.0 nativeFlow): owner turns it on
+  with `.buttons on`. When ON, `.menu` sends XBOT image + INFO BOT caption,
+  then a list to choose a category menu, with Ping/Alive below, and every
+  command reply carries relevant buttons. Tapping a button/list row runs
+  that command. When OFF, replies are plain clean text/media.
   Owner: `.mode public|private`, `.buttons on|off`, `.antidelete on|off`
   (antidelete ON by default: deleted message/video/image/audio/document/
   status is resent to the paired/owner number with sender/chat info).
@@ -45,13 +45,13 @@ WhatsApp bot platform: multi-session Baileys bot (369 commands) + pairing websit
   node_modules; yt-dlp standalone binary is fetched once from GitHub
   releases on first download (no Python needed, works on Render).
   Public links only, 50 MB cap (`max_download_mb` setting), clear errors.
-- Live games (super 3D modern, playable inside WhatsApp webview):
-  `.games` list menu; `.ttt` `.chess` `.connect4` `.2048` `.snake`
-  `.memory` `.mines` `.slots` `.roulette` `.blackjack` send an
-  Open game button (cta_url webview) to `/games/<game>` hosted by the
-  bot server (hub `/games`). `.ttt` also plays with number buttons
-  directly in chat. Base URL from `games_base_url` setting or
-  `site_domain` (default xbot.lupinverse.site).
+- Live games (super 3D modern, live HTML card INSIDE the chat bubble —
+  GenAIHtmlCardPrimitive via botForwardedMessage > richResponseMessage,
+  `src/livecard.js`, own implementation on stock Baileys, no website):
+  `.ttt` `.chess` `.connect4` `.2048` `.snake` `.memory` send a playable
+  card in chat (WhatsApp Android renders it; iOS/Web do not). `.ttt` also
+  plays with number buttons/text in chat as fallback. `.games` lists them.
+  Live rendering unproven until a real phone test.
 - Admin panel on website: users, sessions, payments, bundles, trial, referral, settings, channels.
 - Bot replies English, website Swahili. Nothing hardcoded: defaults in
   `src/config.js`, real settings in Supabase `xbot_settings`.

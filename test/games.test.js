@@ -3,13 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { GAMES, gameUrl, gamesHubUrl, tttWinner, tttBotMove } from '../src/games.js';
 import { COMMANDS, handleCommand } from '../src/commands.js';
+import { buildLiveCardMessage, gameCardHtml, LIVE_GAMES } from '../src/livecard.js';
 import { createServer } from '../src/server.js';
 
 const USER = '255700000002@s.whatsapp.net';
 function ctxFor(text, sent) {
   const [cmd, ...args] = text.slice(1).split(/\s+/);
   return { sock: { user: { id: '255700000001@s.whatsapp.net' },
-      async sendMessage(jid, content) { sent.push(content); return { key: { id: 's1' } }; } },
+      async sendMessage(jid, content) { sent.push(content); return { key: { id: 's1' } }; },
+      async relayMessage(jid, message, opts) { sent.push({ relay: message, opts }); return {}; } },
     jid: USER, sender: USER, text, cmd: cmd.toLowerCase(), args,
     prefix: '.', settings: { prefix: '.', bot_name: 'XBOT', site_domain: 'xbot.lupinverse.site' },
     session: { number: '255700000001', status: 'connected' },
@@ -38,30 +40,53 @@ test('commands registered for every live game', () => {
     assert.ok(names.has(n), n);
 });
 
-test('.chess sends Open game cta_url webview button', async () => {
+test('live card envelope: GenAIHtmlCardPrimitive, no website', () => {
+  assert.deepEqual(LIVE_GAMES, ['ttt', 'chess', 'connect4', '2048', 'snake', 'memory']);
+  for (const g of LIVE_GAMES) {
+    const html = gameCardHtml(g);
+    assert.match(html, /XBOT LIVE/);
+    assert.doesNotMatch(html, /https?:\/\//);
+    assert.ok(Buffer.byteLength(html) < 64 * 1024, g);
+    const msg = buildLiveCardMessage(html, { title: g });
+    const rich = msg.botForwardedMessage.message.richResponseMessage;
+    const unified = JSON.parse(Buffer.from(rich.unifiedResponse.data, 'base64').toString());
+    const prim = unified.sections[0].view_model.primitive;
+    assert.equal(prim.__typename, 'GenAIHtmlCardPrimitive');
+    assert.equal(prim.html_content, html);
+    assert.equal(rich.contextInfo.forwardOrigin, 'META_AI');
+  }
+});
+
+test('.chess sends live HTML card in chat, not a website link', async () => {
   const sent = [];
   await handleCommand(ctxFor('.chess', sent));
-  const btns = sent[0].interactive.nativeFlow.buttons;
-  assert.equal(btns[0].type, 'cta_url');
-  assert.equal(btns[0].webview, true);
-  assert.equal(btns[0].url, 'https://xbot.lupinverse.site/games/chess');
+  assert.ok(sent[0].relay, 'relayed live card');
+  const rich = sent[0].relay.botForwardedMessage.message.richResponseMessage;
+  const unified = JSON.parse(Buffer.from(rich.unifiedResponse.data, 'base64').toString());
+  assert.match(unified.sections[0].view_model.primitive.html_content, /Chess/);
+  assert.doesNotMatch(JSON.stringify(sent), /games\/chess/);
 });
 
-test('.games sends list of all 10 games', async () => {
+test('buttons OFF by default: .games plain, .ping plain; .buttons on enables', async () => {
   const sent = [];
   await handleCommand(ctxFor('.games', sent));
-  assert.equal(sent[0].list.sections[0].rows.length, 10);
+  assert.match(sent[0].text, /LIVE GAMES/);
+  assert.equal(sent[0].list, undefined);
+  sent.length = 0;
+  await handleCommand(ctxFor('.ping', sent));
+  assert.match(sent[0].text, /Pong/);
+  assert.equal(sent[0].interactive, undefined);
 });
 
-test('.ttt button fallback: board buttons, move, bot replies', async () => {
+test('.ttt live card first, button board fallback when buttons on', async () => {
   const sent = [];
   await handleCommand(ctxFor('.ttt', sent));
-  const btns = sent[0].interactive.nativeFlow.buttons;
-  assert.equal(btns.length, 9);
-  assert.match(btns[0].id, /ttt%201|ttt 1/);
-  assert.equal(sent[1].interactive.nativeFlow.buttons[0].url, 'https://xbot.lupinverse.site/games/ttt');
+  assert.match(sent[0].text, /Tic Tac Toe/); // plain board (buttons off)
+  assert.ok(sent[1].relay, 'live card relayed');
+  const ctx = ctxFor('.ttt 5', sent);
+  ctx.settings.buttons_enabled = true;
   sent.length = 0;
-  await handleCommand(ctxFor('.ttt 5', sent));
+  await handleCommand(ctx);
   assert.match(sent[0].interactive.body, /❌/);
   assert.match(sent[0].interactive.body, /⭕/);
   assert.equal(sent[0].interactive.nativeFlow.buttons.length, 7);

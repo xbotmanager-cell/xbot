@@ -1,6 +1,5 @@
-// XBOT live games catalog — playable inside WhatsApp via webview pages
-// hosted by the bot server at /games/<slug>, plus in-chat button fallback
-// for Tic Tac Toe. Clean, no hardcoded domain: settings decide the base.
+// XBOT live games catalog. Playable games are sent as live HTML cards
+// inside the chat bubble (src/livecard.js), not website links.
 export const GAMES = [
   { slug: 'ttt', command: 'ttt', name: 'Tic Tac Toe', icon: '❌', tag: 'Vs bot · buttons in chat too' },
   { slug: 'chess', command: 'chess', name: 'Chess', icon: '♟️', tag: 'Full board vs bot' },

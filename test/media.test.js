@@ -25,7 +25,7 @@ function makeCtx(text, { sock = mockSock(), quotedMessage, ...rest } = {}) {
   const [cmd, ...args] = text.slice(1).trim().split(/\s+/);
   return {
     sock, jid: USER, sender: USER, text, cmd: cmd.toLowerCase(), args, prefix: '.',
-    settings: { prefix: '.', bot_name: 'XBOT' },
+    settings: { prefix: '.', bot_name: 'XBOT', buttons_enabled: true },
     session: { number: '255700000001', status: 'connected' },
     msg: {
       key: { remoteJid: USER, participant: USER, id: 'msg1', fromMe: false },

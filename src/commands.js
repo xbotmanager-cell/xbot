@@ -10,14 +10,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withForwardedFromChannel } from './channels.js';
-import { GAMES, gameUrl, gamesHubUrl, tttWinner, tttBotMove, tttDraw } from './games.js';
+import { GAMES, tttWinner, tttBotMove, tttDraw } from './games.js';
+import { LIVE_GAMES, gameCardHtml, sendLiveCard } from './livecard.js';
 import {
   unwrapMessage, findMedia, safeHttpUrl, hostOf, searchYouTube, downloadWithYtDlp,
   convertMedia, sniffExt, VOICE_EFFECTS, screenshotWebsite, fmtDuration,
 } from './downloaders.js';
 
 const STARTED_AT = Date.now();
-const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: true, antidelete: true };
+const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: false, antidelete: true };
 const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Owner'];
 
 // In-memory state (games, warnings). Settings/toggles/bans persist via ctx.store when present.
@@ -74,7 +75,8 @@ export function extractInteractiveCommand(msg, prefix = '.') {
   return commandFromButtonId(walk(msg?.message || msg), prefix);
 }
 const quickButton = (command, text) => ({ type: 'quick_reply', id: buttonIdForCommand(command), text });
-const buttonsEnabled = ctx => setting(ctx, 'buttonsEnabled', true) !== false && setting(ctx, 'buttons_enabled', true) !== false;
+// Buttons mode OFF by default: only ON when owner runs .buttons on.
+const buttonsEnabled = ctx => setting(ctx, 'buttonsEnabled', false) === true || setting(ctx, 'buttons_enabled', false) === true;
 // Relevant buttons for a reply: open/copy for links and codes, repeat/menu
 // actions for games and categories, Menu/Ping/Alive everywhere else.
 export function relevantButtons(ctx, text = '') {
@@ -1113,19 +1115,18 @@ const MOTIVATION = [
   'Hard days build strong people. This is training, not punishment.',
 ];
 const gameKey = ctx => `${ctx.jid}:${ctx.sender}`;
-// Live games: Open game button (cta_url, opens in WhatsApp webview where
-// supported) + copy link. Falls back to plain text with the link.
+// Live games: HTML card inside the chat bubble (GenAI primitive), NOT a
+// website. Card cannot talk back; if relay fails, fall back to text/buttons.
 async function sendGameLink(ctx, game) {
-  const url = gameUrl(ctx.settings || {}, game.slug);
-  const body = `${game.icon} *${game.name}* — live game\n${game.tag}\n▶️ Tap Open game to play inside WhatsApp`;
-  if (!buttonsEnabled(ctx)) return reply(ctx, `${body}\n${url}`, { noButtons: true });
-  const content = { interactive: { body, footer: `${botName(ctx)} Games`,
-    nativeFlow: { buttons: [
-      { type: 'cta_url', text: `🎮 Open ${game.name}`, url, webview: true },
-      { type: 'cta_copy', text: '📋 Copy link', code: url },
-    ] } } };
-  try { return await sendRaw(ctx, content); }
-  catch { return reply(ctx, `${body}\n${url}`, { noButtons: true }); }
+  if (LIVE_GAMES.includes(game.slug)) {
+    try {
+      const sendCard = ctx.sendLiveCard || ((sock, jid, html, opts) => sendLiveCard(sock, jid, html, opts));
+      return await sendCard(ctx.sock, ctx.jid, gameCardHtml(game.slug),
+        { title: `${game.icon} ${game.name} · XBOT` });
+    } catch { /* fall through to fallback below */ }
+  }
+  const body = `${game.icon} *${game.name}*\n${game.tag}\nLive card could not load on this chat.`;
+  return reply(ctx, body, { noButtons: true });
 }
 const liveGame = slug => ctx => sendGameLink(ctx, GAMES.find(g => g.slug === slug));
 def('Fun & Games', 'dice', 'Roll a dice (or many: dice 3)', 'dice [count]', ctx => {
@@ -1278,7 +1279,7 @@ def('Fun & Games', 'tictactoe', 'Live Tic Tac Toe + play with buttons in chat', 
     await reply(ctx, finished ? body : `${body}\nPlay: ${prefixOf(ctx)}ttt <1-9>`,
       finished ? {} : { noButtons: true });
   }
-  if (fresh || finished) await sendGameLink(ctx, GAMES.find(g => g.slug === 'ttt'));
+  if (fresh) await sendGameLink(ctx, GAMES.find(g => g.slug === 'ttt'));
 }, ['ttt']);
 // Live games hub + one command per game (Open game webview button).
 def('Fun & Games', 'games', 'Live games menu — play inside WhatsApp', 'games', async ctx => {
@@ -1287,13 +1288,13 @@ def('Fun & Games', 'games', 'Live games menu — play inside WhatsApp', 'games',
     ...GAMES.map(g => `𖣘 ➤ ${g.icon} *${g.name}* — ${p}${g.command}`),
     '', treeRow('PLAY', 'Tap a game below 👇'),
   ]);
-  if (!buttonsEnabled(ctx)) return reply(ctx, `${body}\n${gamesHubUrl(ctx.settings || {})}`, { noButtons: true });
+  if (!buttonsEnabled(ctx)) return reply(ctx, body, { noButtons: true });
   const content = { list: { title: `${botName(ctx)} Games`, body,
     footer: setting(ctx, 'siteDomain', 'xbot.lupinverse.site'), buttonText: '🎮 Open games',
     sections: [{ title: 'Live games', rows: GAMES.map(g => ({
       id: buttonIdForCommand(g.command), title: `${g.icon} ${g.name}`, description: g.tag })) }] } };
   try { return await sendRaw(ctx, content); }
-  catch { return reply(ctx, `${body}\n${gamesHubUrl(ctx.settings || {})}`, { noButtons: true }); }
+  catch { return reply(ctx, body, { noButtons: true }); }
 }, ['livegames', 'playgames']);
 def('Fun & Games', 'chess', 'Live Chess vs the bot', 'chess', liveGame('chess'));
 def('Fun & Games', 'connect4', 'Live Connect Four vs the bot', 'connect4', liveGame('connect4'), ['c4', 'connectfour']);
@@ -2081,7 +2082,7 @@ def('Owner', 'antidelete', 'Deleted messages resent to owner number on/off (defa
   await saveSetting(ctx, 'antidelete', arg === 'on');
   return reply(ctx, `✅ Antidelete: ${arg.toUpperCase()}`);
 });
-def('Owner', 'buttons', 'Buttons under every reply on/off', 'buttons on|off', async ctx => {
+def('Owner', 'buttons', 'Buttons under every reply on/off (default OFF)', 'buttons on|off', async ctx => {
   if (!(await requireOwner(ctx))) return;
   const arg = (ctx.args[0] || '').toLowerCase();
   if (!['on', 'off'].includes(arg)) return reply(ctx, `Buttons: ${buttonsEnabled(ctx) ? 'ON' : 'OFF'}\nUsage: ${prefixOf(ctx)}buttons on|off`);
