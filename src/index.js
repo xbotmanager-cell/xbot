@@ -1,18 +1,16 @@
 import { loadConfig } from './config.js';
-import { Supabase, MemoryDb } from './supabase.js';
+import { Supabase } from './supabase.js';
 import { Store } from './store.js';
 import { SessionManager } from './sessions.js';
 import { createServer } from './server.js';
 import { handleCommand, extractInteractiveCommand } from './commands.js';
+import { loadProcessed } from './dedupe.js';
 
-const cfg = loadConfig(process.env, { allowMissingDb: true });
-const useMemoryDb = !cfg.supabaseUrl || !cfg.supabaseKey;
-if (useMemoryDb) {
-  console.warn('[AI Studio] SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set — using in-memory database (data resets on restart).');
-}
-const db = useMemoryDb ? new MemoryDb() : new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
+const cfg = loadConfig(); // fail fast: Supabase-only, no memory fallback
+const db = new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
 const store = new Store(db);
-await store.loadSettings();
+await store.loadSettings(); // fail fast if Supabase unreachable
+await loadProcessed(db).catch(e => console.error('processed preload', e.message));
 
 const sessions = new SessionManager({
   db, store, settings: store.settings,
@@ -29,9 +27,7 @@ const sessions = new SessionManager({
   },
 });
 
-if (!useMemoryDb) {
-  await sessions.restoreAll().catch(e => console.error('restore', e.message));
-}
+await sessions.restoreAll().catch(e => console.error('restore', e.message));
 
 // Enforce trial & subscription expiration on the backend every 60 seconds.
 const enforceTimer = setInterval(async () => {
@@ -48,12 +44,12 @@ const enforceTimer = setInterval(async () => {
           status: 'expired',
           updated_at: new Date().toISOString(),
         }).catch(() => {});
-        await store.addNotification(accountId, {
+        await store.addNotification?.(accountId, {
           type: 'bot_disconnected',
           title: 'Kifurushi kimeisha',
           message: 'Bot yako imesimamishwa kwa sababu muda wa huduma umeisha. Lipia kifurushi kuendelea.',
         }).catch(() => {});
-        await store.addBotEvent(accountId, {
+        await store.addBotEvent?.(accountId, {
           sessionId: sid,
           type: 'expired',
           title: 'Bot imesimamishwa',

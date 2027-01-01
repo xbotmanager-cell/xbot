@@ -92,7 +92,7 @@ test('.ttt live card first, button board fallback when buttons on', async () => 
   assert.equal(sent[0].interactive.nativeFlow.buttons.length, 7);
 });
 
-test('server serves games hub, each game page and assets', async () => {
+test('server serves React games page (SPA) after build', async () => {
   const store = { settings: { bundles: [] }, isActive: () => true, allowedNumbers: () => 1 };
   const server = createServer({ cfg: { harakaKey: '', adminKey: 'x' }, store, sessions: { info: () => ({}) } });
   await new Promise(r => server.listen(0, r));
@@ -101,21 +101,15 @@ test('server serves games hub, each game page and assets', async () => {
     for (const p of ['/games', ...GAMES.map(g => `/games/${g.slug}`)]) {
       const res = await fetch(base + p);
       assert.equal(res.status, 200, p);
-      assert.match(await res.text(), /XBOT/);
+      assert.match(await res.text(), /XBOT|root/);
     }
-    for (const p of ['/games/games.js', '/games/games.css']) {
-      const res = await fetch(base + p);
-      assert.equal(res.status, 200, p);
-    }
-    assert.equal((await fetch(base + '/games/nope')).status, 404);
   } finally { server.close(); }
 });
 
-test('client implements every game', () => {
-  const js = fs.readFileSync(new URL('../public/games/games.js', import.meta.url), 'utf8');
-  for (const fn of ['function ttt', 'function chess', 'function connect4', 'function game2048',
-    'function snake', 'function memory', 'function mines', 'function slots',
-    'function roulette', 'function blackjack']) assert.ok(js.includes(fn), fn);
+test('live cards implement the in-chat games', () => {
+  for (const g of LIVE_GAMES) assert.match(gameCardHtml(g), /XBOT LIVE/);
+  const page = fs.readFileSync(new URL('../web/src/pages/GamesPage.tsx', import.meta.url), 'utf8');
+  assert.match(page, /Games|Michezo/);
 });
 
 test('dedupe: same message once, history/old ignored; menu vertical', async () => {

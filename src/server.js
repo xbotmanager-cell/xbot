@@ -326,7 +326,7 @@ export function createServer({ cfg, store, sessions }) {
         }
         const row = { id: id('ses_'), account_id: a.id, number: phone, status: 'pairing' };
         await store.db.insert('xbot_sessions', row);
-        await store.addBotEvent(a.id, {
+        await store.addBotEvent?.(a.id, {
           sessionId: row.id,
           type: 'pairing',
           title: 'Maandalizi ya muunganiko',
@@ -407,7 +407,7 @@ export function createServer({ cfg, store, sessions }) {
           await sessions.stop(sid);
           await store.db.remove('xbot_sessions', `?id=eq.${encodeURIComponent(sid)}`);
           if (sessionRow?.account_id) {
-            await store.addBotEvent(sessionRow.account_id, {
+            await store.addBotEvent?.(sessionRow.account_id, {
               sessionId: sid,
               type: 'disconnected',
               title: 'Bot imetenganishwa',
@@ -484,7 +484,7 @@ export function createServer({ cfg, store, sessions }) {
           out = await pay.collect({ phone: payment.phone, amount, orderId: payment.id });
         } catch (err) {
           await store.db.update('xbot_payments', `?id=eq.${encodeURIComponent(payment.id)}`, { status: 'failed' }).catch(() => {});
-          await store.addNotification(a.id, {
+          await store.addNotification?.(a.id, {
             type: 'payment_failed',
             title: 'Malipo yameshindikana',
             message: err instanceof Error ? err.message : 'Ombi la malipo halikuweza kukamilika.',

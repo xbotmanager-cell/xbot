@@ -155,7 +155,7 @@ export class SessionManager {
             entry._accountAt = Date.now();
           }
           if (!res?.started && this.store?.addNotification) {
-            await this.store.addNotification(sessionRow.account_id, {
+            await this.store.addNotification?.(sessionRow.account_id, {
               type: 'bot_connected',
               title: 'Bot imeunganishwa',
               message: entry.number ? `Namba ${entry.number} iko hewani.` : 'Bot yako iko hewani.',
@@ -176,7 +176,7 @@ export class SessionManager {
           await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
             { status: 'logged_out', updated_at: new Date().toISOString() }).catch(() => {});
           if (sessionRow.account_id && this.store?.addNotification) {
-            await this.store.addNotification(sessionRow.account_id, {
+            await this.store.addNotification?.(sessionRow.account_id, {
               type: 'bot_disconnected',
               title: 'Bot imekatika',
               message: entry.number ? `Namba ${entry.number} imetolewa kwenye WhatsApp.` : 'Bot yako imetolewa kwenye WhatsApp.',
@@ -273,7 +273,10 @@ export class SessionManager {
     return (rows || []).length;
   }
   async handleIncoming(sock, entry, sessionRow, baileys, msg) {
-    if (await handleAntidelete(sock, entry.antideleteCache, msg, this.store.settings, this.logger).catch(() => false)) return;
+    // Fast path: only delete-notices go through antidelete; normal commands
+    // never wait on it.
+    const isRevoke = !!msg.message?.protocolMessage || !!msg.message?.ephemeralMessage?.message?.protocolMessage;
+    if (isRevoke && await handleAntidelete(sock, entry.antideleteCache, msg, this.store.settings, this.logger).catch(() => false)) return;
     cacheForAntidelete(entry.antideleteCache, msg, this.store.settings,
       m => baileys.downloadMediaMessage(m, 'buffer', {}, { logger: console, reuploadRequest: sock.updateMediaMessage }))
       .catch(() => {});

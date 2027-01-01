@@ -1,4 +1,4 @@
-export function loadConfig(env = process.env, { allowMissingDb = false } = {}) {
+export function loadConfig(env = process.env) {
   const cfg = {
     supabaseUrl: (env.SUPABASE_URL || '').trim().replace(/\/$/, ''),
     supabaseKey: (env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
@@ -7,13 +7,11 @@ export function loadConfig(env = process.env, { allowMissingDb = false } = {}) {
     adminKey: (env.ADMIN_KEY || '').trim(),
     port: Number(env.PORT || 3000),
   };
-  if (!allowMissingDb) {
-    const missing = [];
-    if (!cfg.supabaseUrl) missing.push('SUPABASE_URL');
-    if (!cfg.supabaseKey) missing.push('SUPABASE_SERVICE_ROLE_KEY');
-    if (missing.length) throw new Error(`Missing env: ${missing.join(', ')}`);
-  }
-  if (cfg.supabaseKey && cfg.supabaseKey.startsWith('sb_publishable_')) {
+  const missing = [];
+  if (!cfg.supabaseUrl) missing.push('SUPABASE_URL');
+  if (!cfg.supabaseKey) missing.push('SUPABASE_SERVICE_ROLE_KEY');
+  if (missing.length) throw new Error(`Missing env: ${missing.join(', ')} — XBOT is Supabase-only, no memory/disk fallback`);
+  if (cfg.supabaseKey.startsWith('sb_publishable_')) {
     throw new Error('SUPABASE_SERVICE_ROLE_KEY must be secret/service_role, not publishable');
   }
   return cfg;
@@ -50,6 +48,8 @@ export const DEFAULT_SETTINGS = {
   // Bot configuration
   prefix: '.',
   max_download_mb: 50,
+  buttons_enabled: false, // OFF until owner runs .buttons on
+  antidelete: true,
   disabled_commands: [],
   main_channel: { invite: 'https://whatsapp.com/channel/0029VbEO2qH8V0trYvsxMw2W', jid: null, name: 'XBOT' },
   follow_channels: [],

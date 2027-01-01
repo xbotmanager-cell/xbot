@@ -8,13 +8,14 @@ export const recoveryCode = () => crypto.randomBytes(6).toString('hex').toUpperC
 export class Store {
   constructor(db) { this.db = db; this.settings = { ...DEFAULT_SETTINGS }; }
   async loadSettings() {
-    const rows = await this.db.select('xbot_settings', '?select=key,value').catch(() => []);
+    const rows = await this.db.select('xbot_settings', '?select=key,value'); // fail fast, no silent defaults
     for (const r of rows || []) this.settings[r.key] = r.value;
     return this.settings;
   }
   async setSetting(key, value) {
-    this.settings[key] = value;
+    // Supabase first; a failed write must not look saved.
     await this.db.upsert('xbot_settings', [{ key, value, updated_at: new Date().toISOString() }], 'key');
+    this.settings[key] = value;
   }
   async accountByFingerprint(fp) {
     const rows = await this.db.select('xbot_accounts', `?select=*&fingerprint=eq.${encodeURIComponent(fp)}`);

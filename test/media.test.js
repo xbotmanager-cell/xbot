@@ -133,7 +133,7 @@ test('ffmpeg conversions: toaudio, tomp3, tovoice, bass effect', { skip: !hasFfm
 });
 
 test('ffmpeg conversions: tovideo, togif, tosticker chain', { skip: !hasFfmpeg }, async () => {
-  const sticker = fs.readFileSync(new URL('../assets/xbot.webp', import.meta.url));
+  const sticker = Buffer.from(fs.readFileSync(new URL('../assets/xbot.webp.b64', import.meta.url), 'utf8'), 'base64');
   const sock = mockSock({ async downloadMediaMessage() { return sticker; } });
   await handleCommand(makeCtx('.tovideo', { sock, quotedMessage: quoted('stickerMessage') }));
   const video = mediaSent(sock, 'video');
