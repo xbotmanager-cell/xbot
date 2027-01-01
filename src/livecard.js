@@ -1,17 +1,25 @@
 // Live HTML card inside the WhatsApp chat bubble (GenAI primitive).
-// Technique (public docs: RennZSync MIT rich-webui, Zaileys htmlApp):
+// Correct wire format (public docs: RennZSync rich-webui, Zaileys htmlApp,
+// Tederby WEBVIEW_PAYLOAD empirical spec):
 //   botForwardedMessage > richResponseMessage > unifiedResponse.data
-//   data = base64(JSON { sections:[{ view_model:{ primitive:
-//     { __typename:'GenAIHtmlCardPrimitive', html_content, trusted_sources },
+//   data = base64(JSON { response_id, sections:[{ view_model:{ primitive:
+//     { __typename:'GenAIaeacdsnwHtmlPrimitive', payload:<html>,
+//       trusted_sources:[] },
 //     __typename:'GenAISingleLayoutViewModel' } }] })
-// WhatsApp Android renders the HTML offline in the bubble (JS/canvas/touch
-// work; no network, no storage, cannot talk back to the bot). iOS/Web do not
-// render it, so callers always keep a text/button fallback. This is our own
-// clean implementation on stock Baileys 7.3.0 proto + relayMessage — no fork,
-// no third-party package. Live rendering is unproven until a phone test.
+// The typename is WhatsApp's obfuscated identifier and the HTML field is
+// `payload` — 'GenAIHtmlCardPrimitive'/'html_content' renders as a tiny
+// empty bubble on Android (seen live). contextInfo must be clean
+// (forwardingScore 0, isForwarded false, forwardOrigin 1=CHAT) or the
+// client shows a Download/security prompt instead of the card; an
+// identical MESSAGE_EDIT follow-up (bypassDownload, default ON) forces
+// immediate render. WhatsApp Android renders the HTML offline in the
+// bubble (JS/canvas/touch work; no network, no storage, cannot talk back
+// to the bot). iOS/Web do not render it, so callers keep a fallback for
+// relay failure only. Own clean implementation on stock Baileys 7.3.0
+// proto + relayMessage — no fork, no third-party package.
 import crypto from 'node:crypto';
 
-export const LIVE_CARD_TYPENAME = 'GenAIHtmlCardPrimitive';
+export const LIVE_CARD_TYPENAME = 'GenAIaeacdsnwHtmlPrimitive';
 export const LIVE_CARD_MAX_BYTES = 64 * 1024;
 const DEFAULT_BOT_JID = '867051314767696@bot'; // Meta AI forward identity
 
@@ -23,7 +31,7 @@ export function buildLiveCardMessage(html, { title = 'XBOT', botJid = DEFAULT_BO
     response_id: uuid,
     sections: [{
       view_model: {
-        primitive: { __typename: LIVE_CARD_TYPENAME, html_content: html, trusted_sources: [] },
+        primitive: { __typename: LIVE_CARD_TYPENAME, payload: html, trusted_sources: [] },
         __typename: 'GenAISingleLayoutViewModel',
       },
     }],
@@ -37,14 +45,14 @@ export function buildLiveCardMessage(html, { title = 'XBOT', botJid = DEFAULT_BO
     botForwardedMessage: {
       message: {
         richResponseMessage: {
-          messageType: 'AI_RICH_RESPONSE_TYPE_STANDARD',
-          submessages: [{ messageType: 'AI_RICH_RESPONSE_TEXT', messageText: title }],
+          messageType: 1, // AI_RICH_RESPONSE_TYPE_STANDARD
+          submessages: [{ messageType: 2, messageText: title }], // AI_RICH_RESPONSE_TEXT
           unifiedResponse: { data: Buffer.from(JSON.stringify(unified), 'utf8').toString('base64') },
           contextInfo: {
-            forwardingScore: 1,
-            isForwarded: true,
+            forwardingScore: 0,
+            isForwarded: false,
             forwardedAiBotMessageInfo: { botJid },
-            forwardOrigin: 'META_AI',
+            forwardOrigin: 1, // CHAT — clean origin, no Download prompt
           },
         },
       },
@@ -52,23 +60,29 @@ export function buildLiveCardMessage(html, { title = 'XBOT', botJid = DEFAULT_BO
   };
 }
 
-// Send the card via relayMessage. bypassDownload sends an identical edit
-// (protocolMessage type 14) right after, which makes WhatsApp render the
-// card immediately instead of a Download prompt — but the card then reloads
-// when the keyboard opens, resetting game state, so games keep it off.
-export async function sendLiveCard(sock, jid, html, { title = 'XBOT', bypassDownload = false } = {}) {
+// Send the card via relayMessage, messageId = response_id UUID.
+// bypassDownload (default ON): right after the card, relay an identical
+// MESSAGE_EDIT (protocolMessage type 14) of the same message — WhatsApp
+// then renders the card immediately instead of showing the
+// "can't verify the security of this media / Download" prompt (seen live
+// with it off). Cost: the card reloads if the recipient opens the
+// keyboard; game cards have no text inputs, so state is safe in practice.
+export async function sendLiveCard(sock, jid, html, { title = 'XBOT', bypassDownload = true } = {}) {
   if (!sock?.relayMessage) throw new Error('live card needs sock.relayMessage');
-  const message = buildLiveCardMessage(html, { title });
-  const id = '3EB0' + crypto.randomBytes(18).toString('hex').toUpperCase();
-  await sock.relayMessage(jid, message, { messageId: id });
+  const responseId = crypto.randomUUID();
+  const message = buildLiveCardMessage(html, { title, responseId });
+  await sock.relayMessage(jid, message, { messageId: responseId });
   if (bypassDownload) {
     await sock.relayMessage(jid, {
-      botForwardedMessage: { message: { protocolMessage: {
-        key: { remoteJid: jid, fromMe: true, id }, type: 14, editedMessage: message,
-      } } },
+      protocolMessage: {
+        key: { remoteJid: jid, fromMe: true, id: responseId },
+        type: 14, // MESSAGE_EDIT
+        editedMessage: message,
+        timestampMs: Date.now(),
+      },
     }, {}).catch(() => {});
   }
-  return { key: { remoteJid: jid, fromMe: true, id } };
+  return { key: { remoteJid: jid, fromMe: true, id: responseId } };
 }
 
 // ---------- super 3D modern game card (self-contained, offline) ----------

@@ -6,6 +6,7 @@
 //   settings_backup, group_welcome_text, group_goodbye_text
 // Only defaults live here. No disk, no memory fallback for settings.
 import { withForwardedFromChannel } from './channels.js';
+import { unwrapMessage as engineUnwrap, wrapperFlags, contextInfoOf, messageText as engineText, systemMessageKind } from './messageEngine.js';
 
 export const userPart = jid => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 export const isGroupJid = jid => String(jid || '').endsWith('@g.us');
@@ -105,35 +106,24 @@ export async function flushAnalytics(store) {
 
 // ---------- message inspection ----------
 export function unwrapAutomation(message) {
-  let m = message || {};
-  let viewOnce = false;
-  let groupStatus = false;
-  for (let i = 0; i < 6; i++) {
-    if (m.viewOnceMessage?.message || m.viewOnceMessageV2?.message || m.viewOnceMessageV2Extension?.message) viewOnce = true;
-    if (m.groupStatusMessageV2?.message || m.groupStatusMessage?.message) groupStatus = true;
-    const inner = m.ephemeralMessage?.message
-      || m.viewOnceMessage?.message || m.viewOnceMessageV2?.message || m.viewOnceMessageV2Extension?.message
-      || m.groupStatusMessageV2?.message || m.groupStatusMessage?.message
-      || m.documentWithCaptionMessage?.message;
-    if (!inner) break;
-    m = inner;
-  }
-  return { message: m, viewOnce, groupStatus };
+  const { viewOnce, groupStatus, statusMention } = wrapperFlags(message);
+  return { message: engineUnwrap(message) || {}, viewOnce, groupStatus, statusMention };
 }
 export function automationText(message) {
-  const { message: m } = unwrapAutomation(message);
-  return m.conversation || m.extendedTextMessage?.text
-    || m.imageMessage?.caption || m.videoMessage?.caption || m.documentMessage?.caption || '';
+  return engineText(message);
 }
 function contextOf(m) {
-  return m.extendedTextMessage?.contextInfo || m.imageMessage?.contextInfo || m.videoMessage?.contextInfo
-    || m.stickerMessage?.contextInfo || m.audioMessage?.contextInfo || m.documentMessage?.contextInfo || {};
+  return contextInfoOf(m);
 }
 
 // Anti-bug: detect crash/bug payloads — invisible-character floods, bidi
 // controls, absurd sizes/mentions/dimensions, executable "bug files" and
 // strange unknown payload shapes. Returns a reason or null.
 export function detectBugMessage(msg) {
+  // System notices (status-mention, protocol, reaction/addon, status,
+  // newsletter, group-status) are WhatsApp's own shapes, never bug
+  // payloads — flagging them made the bot delete + warn in groups.
+  if (systemMessageKind(msg)) return null;
   const raw = msg?.message || {};
   const { message: m } = unwrapAutomation(raw);
   const text = automationText(raw);
@@ -178,12 +168,17 @@ export function detectBugMessage(msg) {
 // for spam/flood windows: { recent: Map<key, {text, times:[]}> }.
 export function evaluateGroupMessage({ settings = {}, jid, sender, msg, botNumber, now = Date.now(), state }) {
   const on = name => groupToggle(settings, name, jid);
-  const { message: m, viewOnce, groupStatus } = unwrapAutomation(msg?.message);
+  const { message: m, viewOnce, groupStatus, statusMention } = unwrapAutomation(msg?.message);
   const text = automationText(msg?.message);
   const ci = contextOf(m);
   const hit = (feature, reason) => ({ feature, reason });
 
-  if (groupStatus && on('antigroupstatus')) return hit('antigroupstatus', 'group status posts are not allowed here');
+  // Group status post OR a status mentioning this group: only the
+  // antigroupstatus toggle may act on it (delete + warn per modaction).
+  if ((groupStatus || statusMention || msg?.isGroupStatus) && on('antigroupstatus')) {
+    return hit('antigroupstatus', 'group status posts are not allowed here');
+  }
+  if (systemMessageKind(msg)) return null; // protocol/reaction/status/newsletter: never moderate
   if (viewOnce && on('antiviewonce')) return hit('antiviewonce', 'view-once media is not allowed here');
   if (m.stickerMessage && on('antisticker')) return hit('antisticker', 'stickers are not allowed here');
   if (m.imageMessage && on('antiimage')) return hit('antiimage', 'images are not allowed here');
@@ -284,6 +279,12 @@ export async function moderateGroupMessage({ sock, entry, settings, store, msg, 
   const jid = msg.key.remoteJid;
   if (!isGroupJid(jid) || msg.key.fromMe) return false;
   const sender = msg.key.participant || jid;
+  // System notices never get a bot reply/reaction/delete/warn. The single
+  // exception is a group-status post/mention while antigroupstatus is ON,
+  // which falls through to the normal delete + warn/kick action below.
+  const sysKind = systemMessageKind(msg);
+  if (sysKind && !(sysKind === 'group-status' || sysKind === 'group-status-mention'
+    ? groupToggle(settings, 'antigroupstatus', jid) : false)) return false;
   const anyOn = GROUP_FEATURES.some(f => groupToggle(settings, f.name, jid)
     && !['welcome', 'goodbye', 'autopromote', 'autodemote', 'antijoin'].includes(f.name));
   if (!anyOn) return false;
@@ -402,6 +403,10 @@ export async function handleCall({ sock, settings, sessionId, calls, logger = co
 // Status: auto-view + auto-react.
 export async function handleStatus({ sock, settings, sessionId, msg }) {
   if (msg.key.remoteJid !== 'status@broadcast' || msg.key.fromMe) return false;
+  // Only a real status post, and only when the owner turned the toggles on:
+  // never view/react to protocol, reaction or mention notices.
+  const kind = systemMessageKind(msg);
+  if (kind !== 'status-broadcast') return false;
   let acted = false;
   if (sessionToggle(settings, sessionId, 'autoviewstatus')) {
     await sock.readMessages?.([msg.key]).catch(() => {});

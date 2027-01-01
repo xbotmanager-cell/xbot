@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { COMMANDS, countCommands, handleCommand, extractInteractiveCommand, buttonIdForCommand } from '../src/commands.js';
+import { COMMANDS, CATEGORIES, countCommands, handleCommand, extractInteractiveCommand, buttonIdForCommand, categoryMenu, mainMenu, menuListContent } from '../src/commands.js';
 
 const BOT = '255700000001@s.whatsapp.net';
 const USER = '255700000002@s.whatsapp.net';
@@ -58,7 +58,7 @@ function makeCtx(text, { sock = mockSock(), settings = { prefix: '.', bot_name: 
     ...rest,
   };
 }
-const lastText = sock => [...sock.sent].reverse().map(s => s.content.text || s.content.caption || s.content.interactive?.body || '').find(Boolean) || '';
+const lastText = sock => [...sock.sent].reverse().map(s => s.content.text || s.content.caption || s.content.interactive?.body || s.content.list?.body || '').find(Boolean) || '';
 const buttonsOf = content => content.interactive?.nativeFlow?.buttons || [];
 
 test('registry has 600+ unique real commands across categories', () => {
@@ -77,7 +77,7 @@ test('registry has 600+ unique real commands across categories', () => {
   assert.equal(new Set(aliases).size, aliases.length, 'duplicate aliases');
   const descriptions = COMMANDS.map(c => c.description.toLowerCase());
   assert.equal(new Set(descriptions).size, descriptions.length, 'duplicate descriptions');
-  for (const expected of ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'Owner']) {
+  for (const expected of ['General', 'AI', 'Group', 'Media', 'Fun', 'Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'Owner']) {
     assert.ok(categories.includes(expected), `missing category ${expected}`);
     assert.ok(COMMANDS.some(c => c.category === expected), `empty category ${expected}`);
   }
@@ -100,12 +100,16 @@ test('menu uses rounded box, bot name and categories; allmenu lists commands', a
   assert.match(menu, /GROUP/);
   assert.doesNotMatch(menu, /Follow our channel/);
   assert.doesNotMatch(menu, /whatsapp\.com\/channel/);
-  const menuMsg = sock.sent.find(s => s.content.image).content;
-  assert.ok(menuMsg.image?.length, 'menu sent with XBOT image');
-  assert.equal(menuMsg.contextInfo.isForwarded, true);
-  assert.equal(menuMsg.contextInfo.forwardingScore, 999);
+  // Buttons ON (makeCtx default): ONE list message only — no plain
+  // image menu plus a second buttons/list menu.
+  assert.equal(sock.sent.length, 1, 'buttons ON menu is a single message');
+  assert.equal(sock.sent[0].content.image, undefined, 'no plain menu duplicate');
+  assert.equal(sock.sent[0].content.text, undefined, 'no plain menu duplicate');
+  assert.equal(sock.sent[0].content.contextInfo.isForwarded, true);
+  assert.equal(sock.sent[0].content.contextInfo.forwardingScore, 999);
   const list = sock.sent.at(-1).content.list;
   assert.ok(list, 'main menu sends category list');
+  assert.match(list.body, /INFO BOT/, 'list body carries the full menu text');
   const rows = list.sections.flatMap(sec => sec.rows);
   for (const cat of ['general', 'ai', 'group', 'media', 'fun', 'tools', 'converters', 'math', 'clocks', 'search', 'owner']) {
     assert.ok(rows.some(r => r.id === buttonIdForCommand(`menu ${cat}`)), `list missing ${cat}`);
@@ -399,19 +403,37 @@ test('buttons under every command reply: menu/ping/alive, repeat, copy, open lin
   assert.equal(cta[0].type, 'cta_url');
   assert.match(cta[0].url, /chat\.whatsapp\.com/);
   assert.equal(cta[1].type, 'cta_copy');
-  // Sticker reply gets a button message under it
+  // Sticker cannot carry buttons: sent ONCE as itself, no companion
+  // buttons card under it (no plain + buttons duplicate pair).
   const sock2 = mockSock();
   const contextInfo = { stanzaId: 'img1', participant: OTHER, quotedMessage: { imageMessage: { mimetype: 'image/jpeg' } } };
   await handleCommand(makeCtx('.sticker', { sock: sock2, contextInfo }));
-  assert.ok(sock2.sent.some(s => s.content.sticker));
-  assert.ok(sock2.sent.some(s => buttonsOf(s.content).length), 'buttons under sticker');
-  // Category menu: image header + Menu/Ping/Alive buttons
+  assert.equal(sock2.sent.length, 1, 'sticker sent once only');
+  assert.ok(sock2.sent[0].content.sticker);
+  // Category menu: ONE interactive message, image header + buttons
   const sock3 = mockSock();
   await handleCommand(makeCtx('.menu group', { sock: sock3 }));
+  assert.equal(sock3.sent.length, 1, 'category menu sent once only');
   const cat = sock3.sent.at(-1).content;
   assert.ok(cat.interactive.header.image?.length);
   assert.deepEqual(buttonsOf(cat).map(b => b.id),
     [buttonIdForCommand('menu'), buttonIdForCommand('ping'), buttonIdForCommand('alive')]);
+  // Buttons ON: every reply is a single buttons message, never plain+buttons
+  for (const input of ['.menu', '.ping', '.alive', '.calc 2+2', '.dice', '.help calc']) {
+    const s = mockSock();
+    await handleCommand(makeCtx(input, { sock: s }));
+    assert.equal(s.sent.length, 1, `${input} sent once only`);
+    assert.ok(s.sent[0].content.interactive || s.sent[0].content.list, `${input} is a buttons/list message`);
+    assert.equal(s.sent[0].content.text, undefined, `${input} has no plain duplicate`);
+  }
+  // Buttons OFF: main menu is a single plain image + caption message
+  const sock4 = mockSock();
+  await handleCommand(makeCtx('.menu', { sock: sock4,
+    settings: { prefix: '.', bot_name: 'XBOT', buttons_enabled: false } }));
+  assert.equal(sock4.sent.length, 1, 'buttons OFF menu sent once only');
+  assert.ok(sock4.sent[0].content.image?.length, 'buttons OFF menu keeps XBOT image');
+  assert.match(sock4.sent[0].content.caption, /INFO BOT/);
+  assert.equal(sock4.sent[0].content.list, undefined);
 });
 
 test('tapped button/list ids run their command; mode private/public owner only', async () => {
@@ -442,4 +464,41 @@ test('tapped button/list ids run their command; mode private/public owner only',
     session: { number: '255700000009', status: 'connected' } }));
   assert.match(lastText(sock3), /owner only/i);
   assert.equal(settings.mode, 'public');
+});
+
+
+test('Fun and Games are separate categories with correct counts, vertical menus', async () => {
+  assert.ok(CATEGORIES.includes('Fun') && CATEGORIES.includes('Games'));
+  assert.ok(!CATEGORIES.includes('Fun & Games'));
+  const fun = COMMANDS.filter(c => c.category === 'Fun');
+  const games = COMMANDS.filter(c => c.category === 'Games');
+  assert.equal(fun.length, 47);
+  assert.equal(games.length, 29);
+  assert.equal(CATEGORIES.reduce((n, cat) => n + COMMANDS.filter(c => c.category === cat).length, 0), countCommands());
+  for (const name of ['ttt', 'tictactoe', 'chess', 'snake', 'slots', 'trivia', 'hangman', 'games'])
+    assert.ok(games.some(c => c.name === name || c.aliases.includes(name)), `${name} in Games`);
+  for (const name of ['joke', 'truth', 'dare', 'ship', 'quote', 'horoscope'])
+    assert.ok(fun.some(c => c.name === name), `${name} in Fun`);
+  assert.ok(!fun.some(c => games.includes(c)), 'no overlap');
+  const ctx = { settings: {}, prefix: '.' };
+  const main = mainMenu(ctx);
+  assert.match(main, /\*FUN\* — 47/);
+  assert.match(main, /\*GAMES\* — 29/);
+  assert.match(main, /\.menu fun/);
+  assert.match(main, /\.menu games/);
+  for (const [cat, list] of [['Fun', fun], ['Games', games]]) {
+    const menu = categoryMenu(ctx, cat);
+    const lines = menu.split('\n').filter(l => l.includes('𖣘 ➤ .'));
+    assert.equal(lines.length, list.length, `${cat} one command per line`);
+    for (const line of lines) assert.equal((line.match(/𖣘 ➤ \./g) || []).length, 1, 'vertical, never horizontal');
+  }
+  const rows = menuListContent(ctx).list.sections[0].rows;
+  assert.ok(rows.some(r => r.title.includes('Fun') && r.description === '47 commands'));
+  assert.ok(rows.some(r => r.title.includes('Games') && r.description === '29 commands'));
+  // .menu fun / .menu games / .funmenu / .gamesmenu all route correctly
+  for (const [text, marker] of [['.menu fun', '.joke'], ['.menu games', '.chess'], ['.funmenu', '.joke'], ['.gamesmenu', '.chess']]) {
+    const sock = mockSock();
+    assert.equal(await handleCommand(makeCtx(text, { sock, settings: { prefix: '.', buttons_enabled: false } })), true);
+    assert.ok(lastText(sock).includes(marker), `${text} shows ${marker}`);
+  }
 });

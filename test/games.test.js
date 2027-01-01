@@ -40,30 +40,58 @@ test('commands registered for every live game', () => {
     assert.ok(names.has(n), n);
 });
 
-test('live card envelope: GenAIHtmlCardPrimitive, no website', () => {
+test('live card envelope: GenAIaeacdsnwHtmlPrimitive payload, proto roundtrip', async () => {
   assert.deepEqual(LIVE_GAMES, ['ttt', 'chess', 'connect4', '2048', 'snake', 'memory']);
+  const { proto } = await import('@whiskeysockets/baileys');
   for (const g of LIVE_GAMES) {
     const html = gameCardHtml(g);
     assert.match(html, /XBOT LIVE/);
     assert.doesNotMatch(html, /https?:\/\//);
     assert.ok(Buffer.byteLength(html) < 64 * 1024, g);
-    const msg = buildLiveCardMessage(html, { title: g });
+    const msg = buildLiveCardMessage(html, { title: g, responseId: '11111111-2222-4333-8444-555555555555' });
     const rich = msg.botForwardedMessage.message.richResponseMessage;
+    assert.equal(rich.messageType, 1);
+    assert.equal(rich.submessages[0].messageType, 2);
+    // Clean contextInfo: no forwarded marks, no Download/security prompt
+    assert.equal(rich.contextInfo.forwardingScore, 0);
+    assert.equal(rich.contextInfo.isForwarded, false);
+    assert.equal(rich.contextInfo.forwardOrigin, 1);
+    assert.equal(msg.messageContextInfo.botMetadata.botResponseId, '11111111-2222-4333-8444-555555555555');
     const unified = JSON.parse(Buffer.from(rich.unifiedResponse.data, 'base64').toString());
+    assert.equal(unified.response_id, '11111111-2222-4333-8444-555555555555');
+    assert.equal(unified.sections[0].view_model.__typename, 'GenAISingleLayoutViewModel');
     const prim = unified.sections[0].view_model.primitive;
-    assert.equal(prim.__typename, 'GenAIHtmlCardPrimitive');
-    assert.equal(prim.html_content, html);
-    assert.equal(rich.contextInfo.forwardOrigin, 'META_AI');
+    // Correct obfuscated typename + `payload` field (html_content and
+    // GenAIHtmlCardPrimitive render as a tiny empty bubble on Android)
+    assert.equal(prim.__typename, 'GenAIaeacdsnwHtmlPrimitive');
+    assert.equal(prim.payload, html);
+    assert.equal(prim.html_content, undefined);
+    assert.deepEqual(prim.trusted_sources, []);
+    // Proto encode/decode roundtrip on stock Baileys: fields survive
+    const enc = proto.Message.encode(proto.Message.fromObject(msg)).finish();
+    const dec = proto.Message.toObject(proto.Message.decode(enc), { enums: Number });
+    const decRich = dec.botForwardedMessage.message.richResponseMessage;
+    assert.equal(decRich.messageType, 1);
+    assert.equal(decRich.contextInfo.forwardOrigin, 1);
+    const decUnified = JSON.parse(Buffer.from(decRich.unifiedResponse.data, 'base64').toString());
+    assert.equal(decUnified.sections[0].view_model.primitive.__typename, 'GenAIaeacdsnwHtmlPrimitive');
+    assert.equal(decUnified.sections[0].view_model.primitive.payload, html);
   }
 });
 
 test('.chess sends live HTML card in chat, not a website link', async () => {
   const sent = [];
   await handleCommand(ctxFor('.chess', sent));
-  assert.ok(sent[0].relay, 'relayed live card');
+  // One visible message: card relay + identical MESSAGE_EDIT follow-up
+  // (bypassDownload) that forces Android to render instead of Download.
+  assert.equal(sent.length, 2, 'card + edit follow-up only');
+  assert.ok(sent[0].relay.botForwardedMessage, 'relayed live card');
+  assert.equal(sent[1].relay.protocolMessage.type, 14, 'identical edit follow-up');
+  assert.equal(sent[1].relay.protocolMessage.key.id, sent[0].opts.messageId);
+  assert.deepEqual(sent[1].relay.protocolMessage.editedMessage, sent[0].relay);
   const rich = sent[0].relay.botForwardedMessage.message.richResponseMessage;
   const unified = JSON.parse(Buffer.from(rich.unifiedResponse.data, 'base64').toString());
-  assert.match(unified.sections[0].view_model.primitive.html_content, /Chess/);
+  assert.match(unified.sections[0].view_model.primitive.payload, /Chess/);
   assert.doesNotMatch(JSON.stringify(sent), /games\/chess/);
 });
 
@@ -78,18 +106,39 @@ test('buttons OFF by default: .games plain, .ping plain; .buttons on enables', a
   assert.equal(sent[0].interactive, undefined);
 });
 
-test('.ttt live card first, button board fallback when buttons on', async () => {
+test('.ttt sends live HTML card ONLY, board fallback only if card fails', async () => {
   const sent = [];
   await handleCommand(ctxFor('.ttt', sent));
-  assert.match(sent[0].text, /Tic Tac Toe/); // plain board (buttons off)
-  assert.ok(sent[1].relay, 'live card relayed');
+  // Card relay + identical edit follow-up = one visible card message,
+  // no number/text board duplicate.
+  assert.equal(sent.length, 2, 'card + edit follow-up only');
+  assert.ok(sent[0].relay.botForwardedMessage, 'live card relayed');
+  assert.equal(sent[1].relay.protocolMessage.type, 14);
+  assert.ok(!sent.some(s => s.text || s.interactive), 'no board duplicate');
+  // Buttons ON too: still card only
   const ctx = ctxFor('.ttt 5', sent);
   ctx.settings.buttons_enabled = true;
   sent.length = 0;
   await handleCommand(ctx);
-  assert.match(sent[0].interactive.body, /❌/);
-  assert.match(sent[0].interactive.body, /⭕/);
-  assert.equal(sent[0].interactive.nativeFlow.buttons.length, 7);
+  assert.equal(sent.length, 2, 'card + edit follow-up only');
+  assert.ok(sent[0].relay.botForwardedMessage, 'live card only');
+  assert.ok(!sent.some(s => s.text || s.interactive), 'no number-buttons duplicate');
+  // Card relay fails -> single fallback board (number buttons when ON)
+  const failCtx = ctxFor('.ttt', sent);
+  failCtx.settings.buttons_enabled = true;
+  failCtx.sendLiveCard = async () => { throw new Error('relay failed'); };
+  sent.length = 0;
+  await handleCommand(failCtx);
+  assert.equal(sent.length, 1, 'fallback board sent once only');
+  assert.match(sent[0].interactive.body, /Tic Tac Toe/);
+  assert.ok(sent[0].interactive.nativeFlow.buttons.length >= 1, 'number buttons in fallback');
+  // Card relay fails, buttons OFF -> single plain board fallback
+  const failCtx2 = ctxFor('.chess', sent);
+  failCtx2.sendLiveCard = async () => { throw new Error('relay failed'); };
+  sent.length = 0;
+  await handleCommand(failCtx2);
+  assert.equal(sent.length, 1, 'chess fallback sent once only');
+  assert.match(sent[0].text, /Chess/);
 });
 
 test('server serves React games page (SPA) after build', async () => {

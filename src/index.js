@@ -4,6 +4,7 @@ import { Store } from './store.js';
 import { SessionManager } from './sessions.js';
 import { createServer } from './server.js';
 import { handleCommand, extractInteractiveCommand } from './commands.js';
+import { messageText } from './messageEngine.js';
 import { loadProcessed } from './dedupe.js';
 import { Cluster } from './cluster.js';
 import { flushAnalytics, autoBackupSettings, applyPresenceAndBio } from './automation.js';
@@ -24,8 +25,9 @@ const sessions = new SessionManager({
     const jid = msg.key.remoteJid;
     const prefix = store.settings.prefix || '.';
     // Tapped button/list row runs its command, same as typing it.
-    const text = extractInteractiveCommand(msg, prefix)
-      || msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+    // messageText covers media captions (image + ".stickerpack") and
+    // ephemeral/viewOnce wrappers, not just plain/extended text.
+    const text = extractInteractiveCommand(msg, prefix) || messageText(msg.message);
     if (!text.startsWith(prefix)) return;
     const [cmd, ...args] = text.slice(prefix.length).trim().split(/\s+/);
     await handleCommand({ sock, msg, jid, sender: msg.key.participant || jid, cmd: cmd.toLowerCase(),

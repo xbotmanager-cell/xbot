@@ -10,15 +10,24 @@ import { convertMedia, findMedia, safeHttpUrl, hostOf, sniffExt } from './downlo
 import { GROUP_FEATURES, groupToggle, parseWhen } from './automation.js';
 
 // ---------- status cache (ephemeral: latest statuses seen by this service) ----------
-export const statusCache = new Map(); // participantNumber -> [{msg, at, type}]
-export function cacheStatusMessage(msg) {
+// Media is downloaded ON ARRIVAL (download hook injected by sessions):
+// after a status is deleted/expired the bytes are gone from WhatsApp, so
+// .savestatus and antidelete must already hold them.
+export const statusCache = new Map(); // participantNumber -> [{msg, at, type, buffer, downloadPromise}]
+export function cacheStatusMessage(msg, download) {
   if (msg?.key?.remoteJid !== 'status@broadcast' || msg.key.fromMe) return false;
   const media = findMedia(msg.message);
   if (!media) return false;
   const who = String(msg.key.participant || '').split('@')[0].split(':')[0].replace(/\D/g, '');
   if (!who) return false;
+  const entry = { msg, at: Date.now(), type: media.type, buffer: null, downloadPromise: null };
+  if (typeof download === 'function' && Number(media.data.fileLength || 0) <= 25 * 1024 * 1024) {
+    entry.downloadPromise = Promise.resolve().then(() => download(msg))
+      .then(buf => { entry.buffer = buf?.length ? Buffer.from(buf) : null; return entry.buffer; })
+      .catch(() => null);
+  }
   const list = statusCache.get(who) || [];
-  list.push({ msg, at: Date.now(), type: media.type });
+  list.push(entry);
   statusCache.set(who, list.slice(-5));
   if (statusCache.size > 500) statusCache.delete(statusCache.keys().next().value);
   return true;
@@ -310,9 +319,12 @@ export function registerSmartCommands(def, h) {
     if (!latest) return fail(ctx, `No recent status seen from ${number}. The bot must see the status first (it caches statuses it receives).`);
     try {
       const media = findMedia(latest.msg.message);
-      let buf;
-      if (typeof ctx.sock.downloadMediaMessage === 'function') buf = await ctx.sock.downloadMediaMessage(latest.msg, media);
-      else {
+      let buf = latest.buffer
+        || (latest.downloadPromise ? await latest.downloadPromise.catch(() => null) : null);
+      if (!buf?.length && typeof ctx.sock.downloadMediaMessage === 'function') {
+        buf = await ctx.sock.downloadMediaMessage(latest.msg, media).catch(() => null);
+      }
+      if (!buf?.length) {
         const baileys = await import('@whiskeysockets/baileys');
         buf = await baileys.downloadMediaMessage(latest.msg, 'buffer', {},
           { logger: console, reuploadRequest: ctx.sock.updateMediaMessage });

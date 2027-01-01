@@ -349,3 +349,92 @@ test('new categories work: RPG, canvas card, sticker, photo edit, tools, islamic
   await handleCommand(makeCtx('.analytics', { sock, settings, sender: BOT, jid: BOT }));
   assert.match(lastText(sock), /ANALYTICS/);
 });
+
+test('system notices: group status mention never triggers antibug/reply/react', async () => {
+  const { systemMessageKind } = await import('../src/messageEngine.js');
+  const { SessionManager } = await import('../src/sessions.js');
+  const { reactToChannelPost } = await import('../src/channels.js');
+  const mention = groupMsg({
+    groupStatusMentionMessage: { message: { protocolMessage: {
+      key: { remoteJid: 'status@broadcast', id: 'st1' }, type: 'STATUS_MENTION_MESSAGE',
+    } } },
+  });
+  assert.equal(systemMessageKind(mention), 'group-status-mention');
+  assert.equal(systemMessageKind(groupMsg({ protocolMessage: { type: 14 } })), 'protocol');
+  assert.equal(systemMessageKind(groupMsg({ reactionMessage: { text: '❤️' } })), 'reaction');
+  assert.equal(systemMessageKind({ key: { remoteJid: 'status@broadcast' }, message: { imageMessage: {} } }), 'status-broadcast');
+  assert.equal(systemMessageKind({ key: { remoteJid: '1203631@newsletter' }, message: { conversation: 'post' } }), 'newsletter');
+  assert.equal(systemMessageKind(groupMsg({ conversation: '.menu' })), null, 'real command is content');
+
+  // The screenshot bug: antibug is ON by default and the unknown mention
+  // shape used to be flagged as a bug payload -> delete + warn in group.
+  assert.equal(detectBugMessage(mention), null);
+  assert.equal(evaluateGroupMessage({
+    settings: {}, jid: GROUP, sender: USER, msg: mention, botNumber: BOT,
+  }), null, 'antigroupstatus off: no violation');
+
+  // Full incoming path with auto-read/react/reply ON: bot sends nothing,
+  // reads nothing, reacts to nothing, and never reaches command dispatch.
+  let dispatched = 0;
+  const settings = {
+    prefix: '.', warnings: {},
+    session_toggles: { ses_1: { autoread: true, autoreact: true, autoreply: true, antiprivate: true } },
+  };
+  const store = { settings, isActive: () => true, accountById: async () => ({ id: 'a1' }),
+    async setSetting(k, v) { settings[k] = v; } };
+  const manager = new SessionManager({
+    db: {}, store, settings, onMessage: async () => { dispatched += 1; },
+  });
+  const entry = { number: '255700000001', antideleteCache: new Map() };
+  const sessionRow = { id: 'ses_1', account_id: 'a1', number: '255700000001' };
+  for (const msg of [
+    mention,
+    groupMsg({ statusMentionMessage: { message: { protocolMessage: { type: 'STATUS_MENTION_MESSAGE' } } } }),
+    groupMsg({ protocolMessage: { type: 14, key: { id: 'x' } } }), // edit notice
+    groupMsg({ reactionMessage: { text: '🔥', key: { id: 'x' } } }),
+    groupMsg({ groupStatusMessageV2: { message: { conversation: '.menu' } } }),
+    { key: { remoteJid: 'status@broadcast', participant: USER, id: 's9', fromMe: false },
+      message: { protocolMessage: { type: 0, key: { id: 's8' } } } },
+  ]) {
+    const sock = mockSock();
+    await manager.handleIncoming(sock, entry, sessionRow, {}, msg);
+    assert.equal(sock.sent.length, 0, `no send for ${systemMessageKind(msg)}`);
+    assert.equal(sock.calls.length, 0, `no read/react for ${systemMessageKind(msg)}`);
+  }
+  assert.equal(dispatched, 0, 'system notices never dispatch commands');
+
+  // A real command still reaches dispatch.
+  const sockCmd = mockSock();
+  await manager.handleIncoming(sockCmd, entry, sessionRow, {}, groupMsg({ conversation: '.menu' }));
+  assert.equal(dispatched, 1);
+
+  // Antigroupstatus ON: mention is deleted + warned per modaction (warn).
+  const settingsOn = { prefix: '.', warnings: {}, group_antigroupstatus: { [GROUP]: true } };
+  const storeOn = { settings: settingsOn, isActive: () => true, accountById: async () => ({ id: 'a1' }),
+    async setSetting(k, v) { settingsOn[k] = v; } };
+  const managerOn = new SessionManager({ db: {}, store: storeOn, settings: settingsOn, onMessage: async () => {} });
+  const sockOn = mockSock();
+  await managerOn.handleIncoming(sockOn, { number: '255700000001', antideleteCache: new Map() },
+    sessionRow, {}, mention);
+  assert.ok(sockOn.sent.some(s => s.content.delete), 'mention deleted when antigroupstatus on');
+  assert.match(lastText(sockOn), /warning 1\/3/);
+  assert.ok(!sockOn.calls.some(c => c[0] === 'participants'), 'warn mode: no kick');
+
+  // Status/newsletter dedicated handlers ignore protocol notices.
+  const sockStatus = mockSock();
+  const statusSettings = { session_toggles: { ses_1: { autoviewstatus: true, autoreactstatus: true } } };
+  assert.equal(await handleStatus({
+    sock: sockStatus, settings: statusSettings, sessionId: 'ses_1',
+    msg: { key: { remoteJid: 'status@broadcast', participant: USER, id: 'sp1', fromMe: false },
+      message: { reactionMessage: { text: '❤️' } } },
+  }), false);
+  assert.equal(sockStatus.sent.length + sockStatus.calls.length, 0);
+  const reactions = [];
+  assert.equal(await reactToChannelPost(
+    { newsletterReactMessage: async (...a) => reactions.push(a) },
+    { key: { remoteJid: '1203631@newsletter', server_id: '42', fromMe: false },
+      message: { protocolMessage: { type: 14 } } },
+    { main_channel: { jid: '1203631@newsletter' } },
+  ), false);
+  assert.equal(reactions.length, 0);
+});

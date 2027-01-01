@@ -111,11 +111,18 @@ PORT=3000
 ```
 3. Build `npm install`, Start `npm start`.
 
-## Smart commands (1029 total)
+## Smart commands (1038 total)
 - AI: `.imagine` (Pollinations image), `.voiceai` (quote voice -> Groq Whisper
   -> AI -> voice reply), `.translatevoice <lang>`, `.memorychat`, `.aimemory show|forget`
 - Media/tools: `.savestatus [number]`, `.ocr`, `.removebg`, `.stickerpack`,
   `.makepdf`, `.qrmenu`, `.convertfile <format>`
+- Sound sticker: `.soundsticker` (quote a video, or image caption quoting
+  audio) — native `audioStickerMessage` (field 134) via Baileys 7.3
+  `{ sticker, sound }`, animated 512x512 WebP + Ogg Opus + EXIF sound-sha256
+- Video notes (round PTV, quote a video): `.videonote` (this chat),
+  `.videonoteto <number|group link|channel link>`, `.videonoteperson <number>`,
+  `.videonotegroup <link>`, `.videonotechannel [link]`,
+  `.sendvideonote person|group|channel <target>` (target sends owner-only)
 - Group: `.checklink`, `.pollmaker <template> <question>`, `.groupstats`,
   `.bugmenu` (anti-bug protection menu only)
 - Shop/birthdays: `.shop` (bundles, buy with `.pay`), `.rpgshop` (RPG items),

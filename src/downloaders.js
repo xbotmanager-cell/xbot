@@ -16,36 +16,8 @@ const YTDLP_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-
 export const MAX_DOWNLOAD_MB = 50;
 
 // ---------- message unwrapping (view-once, ephemeral, captions) ----------
-const WRAPPERS = ['viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension',
-  'ephemeralMessage', 'documentWithCaptionMessage', 'editedMessage'];
-export function unwrapMessage(message) {
-  let node = message;
-  for (let depth = 0; depth < 6 && node; depth += 1) {
-    const key = WRAPPERS.find(k => node[k]?.message);
-    if (!key) break;
-    node = node[key].message;
-  }
-  return node || null;
-}
-export function isViewOnce(message) {
-  let node = message;
-  for (let depth = 0; depth < 6 && node; depth += 1) {
-    if (node.viewOnceMessage || node.viewOnceMessageV2 || node.viewOnceMessageV2Extension) return true;
-    const key = WRAPPERS.find(k => node[k]?.message);
-    if (!key) break;
-    node = node[key].message;
-  }
-  const inner = unwrapMessage(message);
-  return Boolean(inner?.imageMessage?.viewOnce || inner?.videoMessage?.viewOnce || inner?.audioMessage?.viewOnce);
-}
-export function findMedia(message) {
-  const inner = unwrapMessage(message);
-  if (!inner) return null;
-  for (const type of ['imageMessage', 'videoMessage', 'stickerMessage', 'audioMessage', 'documentMessage']) {
-    if (inner[type]) return { type, data: inner[type], viewOnce: isViewOnce(message) };
-  }
-  return null;
-}
+// Single source of truth: src/messageEngine.js (all wrapper/context shapes).
+export { unwrapMessage, isViewOnce, findMedia } from './messageEngine.js';
 
 // ---------- URL safety ----------
 export function safeHttpUrl(text) {

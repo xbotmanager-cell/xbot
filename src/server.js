@@ -895,6 +895,10 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
         }
       }
 
+      if (!p.startsWith('/api/') && req.method === 'GET') {
+        res.writeHead(503, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+        return res.end('<!doctype html><html lang="sw"><head><meta charset="utf-8"><title>XBOT</title></head><body style="font-family:sans-serif;background:#0a0a0a;color:#fff;display:grid;place-items:center;min-height:100vh;margin:0"><div style="text-align:center"><h1>XBOT</h1><p>Website inajengwa, jaribu tena baada ya dakika moja.</p></div></body></html>');
+      }
       return json(res, 404, { error: 'Haikupatikana' });
     } catch (e) {
       return json(res, e.status || 500, { error: e.message || 'Hitilafu ya seva' });

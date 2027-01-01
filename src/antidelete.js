@@ -3,58 +3,61 @@
 // it, the original is resent to the owner number (the paired number) with
 // sender/chat info. Owner toggles with .antidelete on|off (Supabase setting).
 import { withForwardedFromChannel } from './channels.js';
+import { unwrapMessage as engineUnwrap, messageText as engineText, findMedia, systemMessageKind } from './messageEngine.js';
 
 export const antideleteEnabled = (settings = {}) =>
   settings.antidelete !== false && settings.anti_delete !== false;
 
-const MEDIA_TYPES = ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'];
-const MAX_CACHE = 500;
+const MAX_CACHE = 2000;
 const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
+const MAX_AGE_MS = 48 * 60 * 60 * 1000; // statuses live 24h; keep a margin
 
-export function unwrapMessage(message) {
-  let m = message || {};
-  for (let i = 0; i < 5; i++) {
-    const inner = m.ephemeralMessage?.message || m.viewOnceMessage?.message
-      || m.viewOnceMessageV2?.message || m.documentWithCaptionMessage?.message;
-    if (!inner) break;
-    m = inner;
-  }
-  return m;
-}
-export function messageText(message) {
-  const m = unwrapMessage(message);
-  return m.conversation || m.extendedTextMessage?.text
-    || m.imageMessage?.caption || m.videoMessage?.caption || m.documentMessage?.caption || '';
-}
-export function mediaOf(message) {
-  const m = unwrapMessage(message);
-  for (const type of MEDIA_TYPES) if (m[type]) return { type, data: m[type] };
-  return null;
-}
+export const unwrapMessage = message => engineUnwrap(message) || {};
+export const messageText = message => engineText(message);
+export const mediaOf = message => findMedia(message);
 const isStatus = jid => jid === 'status@broadcast';
 const userPart = jid => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 
-// Cache one incoming message. Media is downloaded now (after deletion it may
-// be gone). download(msg) -> Buffer, injected by sessions (Baileys).
+// Cache one incoming message (chat, group AND status@broadcast). The entry
+// is stored SYNCHRONOUSLY, before any media download starts, so a delete
+// that arrives while the download is still running still finds the
+// original; handleAntidelete awaits entry.downloadPromise for the buffer.
+// Media is downloaded on arrival because after deletion it may be gone.
+// download(msg) -> Buffer, injected by sessions (Baileys).
 export async function cacheForAntidelete(cache, msg, settings = {}, download) {
   if (!antideleteEnabled(settings) || !msg?.message || !msg.key?.id) return false;
   const m = unwrapMessage(msg.message);
   if (m.protocolMessage) return false; // revoke/edit notices are not content
+  // Status-mention/protocol/reaction/newsletter/group-status notices are
+  // not content either; a real status post (status-broadcast) still caches.
+  const sysKind = systemMessageKind(msg);
+  if (sysKind && sysKind !== 'status-broadcast') return false;
   const entry = {
     key: msg.key,
     message: msg.message,
     text: messageText(msg.message),
     media: mediaOf(msg.message),
     buffer: null,
+    downloadPromise: null,
     at: Date.now(),
+    status: isStatus(msg.key.remoteJid),
   };
+  cache.set(`${msg.key.remoteJid}:${msg.key.id}`, entry);
+  if (msg.key.participant) cache.set(`${msg.key.participant}:${msg.key.id}`, entry);
+  cache.set(msg.key.id, entry);
+  // Prune oldest / expired entries (Map keeps insertion order).
+  const now = Date.now();
+  for (const [k, v] of cache) {
+    if (cache.size <= MAX_CACHE * 3 && now - v.at <= MAX_AGE_MS) break;
+    cache.delete(k);
+  }
   if (entry.media && typeof download === 'function'
       && Number(entry.media.data.fileLength || 0) <= MAX_MEDIA_BYTES) {
-    entry.buffer = await download(msg).catch(() => null);
+    entry.downloadPromise = Promise.resolve().then(() => download(msg))
+      .then(buf => { entry.buffer = buf?.length ? Buffer.from(buf) : null; return entry.buffer; })
+      .catch(() => null);
+    await entry.downloadPromise;
   }
-  cache.set(`${msg.key.remoteJid}:${msg.key.id}`, entry);
-  cache.set(msg.key.id, entry);
-  while (cache.size > MAX_CACHE * 2) cache.delete(cache.keys().next().value);
   return true;
 }
 
@@ -70,7 +73,17 @@ export async function handleAntidelete(sock, cache, msg, settings = {}, logger =
   if (!proto || (proto.type !== 0 && proto.type !== 'REVOKE')) return false;
   const deletedKey = proto.key || {};
   const entry = cache.get(`${deletedKey.remoteJid || msg.key.remoteJid}:${deletedKey.id}`)
+    || (deletedKey.participant ? cache.get(`${deletedKey.participant}:${deletedKey.id}`) : null)
+    || (msg.key.participant ? cache.get(`${msg.key.participant}:${deletedKey.id}`) : null)
     || cache.get(deletedKey.id);
+  // Nothing cached (sent before the bot connected, or a system notice):
+  // stay silent instead of sending a "not cached" placeholder.
+  if (!entry) return false;
+  // Media download may still be running (status deleted seconds after
+  // posting): wait for it so the actual content is resent, not a notice.
+  if (entry?.downloadPromise && !entry.buffer) {
+    await Promise.race([entry.downloadPromise, new Promise(r => setTimeout(r, 20000))]).catch(() => {});
+  }
   const ownerJid = sock?.user?.id
     ? `${userPart(sock.user.id)}@s.whatsapp.net` : null;
   if (!ownerJid) return false;

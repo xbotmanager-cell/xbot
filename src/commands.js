@@ -9,7 +9,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { withForwardedFromChannel } from './channels.js';
+import { withForwardedFromChannel, resolveChannel, parseChannelInvite } from './channels.js';
+import { makeSoundSticker } from './soundSticker.js';
 import { GAMES, tttWinner, tttBotMove, tttDraw } from './games.js';
 import { LIVE_GAMES, gameCardHtml, sendLiveCard } from './livecard.js';
 import {
@@ -19,13 +20,15 @@ import {
 import { registerExtraCommands } from './extraCommands.js';
 import { registerMoreCommands } from './moreCommands.js';
 import { registerSmartCommands } from './smartCommands.js';
+import { contextInfoOf, quotedOfMessage, pickReplyMedia, mediaMatches, messageText } from './messageEngine.js';
+import { claimMessage, isFreshMessage, _resetDedupe } from './dedupe.js';
 import { normalizePhone } from './phone.js';
 import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
-import { GROUP_FEATURES, SESSION_FEATURES, DEFAULT_BAD_WORDS, groupToggle, sessionToggle, recordAnalytics, analyticsSnapshot, parseWhen, autoBackupSettings } from './automation.js';
+import { GROUP_FEATURES, SESSION_FEATURES, DEFAULT_BAD_WORDS, groupToggle, sessionToggle, recordAnalytics, analyticsSnapshot, parseWhen, autoBackupSettings, detectBugMessage, evaluateGroupMessage } from './automation.js';
 
 const STARTED_AT = Date.now();
 const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: false, antidelete: true };
-const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'RPG', 'Canvas', 'Islamic', 'Sticker', 'Download', 'Automation', 'Owner'];
+const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun', 'Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'RPG', 'Canvas', 'Islamic', 'Sticker', 'Download', 'Automation', 'Owner'];
 export { CATEGORIES };
 
 // Ephemeral in-memory state only (live games, stopwatch). Warnings, settings,
@@ -139,22 +142,23 @@ function withButtons(ctx, content) {
 async function sendRaw(ctx, content, jid = ctx.jid) {
   return ctx.sock.sendMessage(jid, withForwardedFromChannel(ctx.settings || {}, content), { quoted: jid === ctx.jid ? ctx.msg : undefined });
 }
-// Every bot reply gets buttons. If WhatsApp rejects the interactive form,
-// fall back to the plain message so the reply still arrives.
+// Buttons ON: ONE buttons message only — never a plain copy plus a buttons
+// copy. Text/image/video replies become a single interactive message.
+// Content that cannot carry buttons (sticker/poll/audio/document/PTV) is
+// sent once as itself, with no extra companion buttons card under it.
+// Only if WhatsApp rejects the interactive form itself do we fall back to
+// the plain message, so the reply still arrives (one visible message).
 const send = async (ctx, content) => {
   const buttoned = withButtons(ctx, content);
+  const { noButtons, ...plain } = content;
+  // Nothing was transformed (buttons OFF, noButtons, or content that
+  // cannot carry buttons): send it once, never retry it as a second copy.
+  if (content.interactive || content.list || (!buttoned.interactive && !buttoned.list)) {
+    return sendRaw(ctx, plain);
+  }
   try {
-    const sent = await sendRaw(ctx, buttoned);
-    // Sticker/poll/audio/document cannot carry buttons: add a small
-    // Menu/Ping/Alive button message right under them.
-    if (!buttoned.interactive && !buttoned.list && buttonsEnabled(ctx) && !content.delete && !content.react && !content.noButtons) {
-      await sendRaw(ctx, { interactive: { body: botName(ctx), footer: setting(ctx, 'siteDomain', 'xbot.lupinverse.site'),
-        nativeFlow: { buttons: relevantButtons(ctx, '') } } }).catch(() => {});
-    }
-    return sent;
-  } catch (e) {
-    if (buttoned === content) throw e;
-    const { noButtons, ...plain } = content;
+    return await sendRaw(ctx, buttoned);
+  } catch {
     return sendRaw(ctx, plain);
   }
 };
@@ -218,37 +222,56 @@ async function api(ctx, label, fn) {
 
 // ---------- message / media helpers ----------
 function contextInfo(ctx) {
-  const m = unwrapMessage(ctx.msg?.message) || {};
-  return m.extendedTextMessage?.contextInfo || m.imageMessage?.contextInfo || m.videoMessage?.contextInfo
-    || m.stickerMessage?.contextInfo || m.audioMessage?.contextInfo || m.documentMessage?.contextInfo || {};
+  return contextInfoOf(ctx.msg?.message);
 }
 function quotedOf(ctx) {
-  const ci = contextInfo(ctx);
-  if (!ci.quotedMessage) return null;
-  return { message: ci.quotedMessage, id: ci.stanzaId, participant: ci.participant };
+  return quotedOfMessage(ctx.msg?.message);
 }
 function mediaOf(message) {
   return findMedia(message);
 }
 async function downloadMedia(ctx, sourceMsg, media) {
-  if (typeof ctx.sock.downloadMediaMessage === 'function') return ctx.sock.downloadMediaMessage(sourceMsg, media);
+  // Prefer a socket-provided downloader (tests/hooks); if it fails or
+  // returns nothing, fall back to Baileys' own downloadMediaMessage,
+  // which unwraps viewOnce/ephemeral itself and can request reupload.
+  if (typeof ctx.sock.downloadMediaMessage === 'function') {
+    try {
+      const buf = await ctx.sock.downloadMediaMessage(sourceMsg, media);
+      if (buf?.length) return buf;
+    } catch { /* fall through to Baileys */ }
+  }
   const baileys = await import('@whiskeysockets/baileys');
   return baileys.downloadMediaMessage(sourceMsg, 'buffer', {}, { logger: console, reuploadRequest: ctx.sock.updateMediaMessage });
 }
 // Buffer of the quoted (or directly sent) media, or null after replying why not.
+// Quoted media wins when it matches; media attached to the command message
+// itself (image with caption ".stickerpack") is used otherwise. A photo
+// sent as document (image/*) counts as an image, etc.
 async function quotedBuffer(ctx, kinds, hint) {
-  const q = quotedOf(ctx);
-  const direct = mediaOf(ctx.msg?.message);
-  const media = q ? mediaOf(q.message) : direct;
-  if (!media || (kinds && !kinds.includes(media.type))) { await fail(ctx, hint); return null; }
+  const picked = pickReplyMedia(ctx.msg?.message, kinds);
+  if (!picked || picked.mismatch) { await fail(ctx, hint); return null; }
+  const { media, quoted: q } = picked;
   const sourceMsg = q
-    ? { key: { remoteJid: ctx.jid, id: q.id, participant: q.participant }, message: unwrapMessage(q.message) }
-    : { ...ctx.msg, message: unwrapMessage(ctx.msg?.message) };
+    ? { key: { remoteJid: q.remoteJid || ctx.jid, id: q.id, participant: q.participant, fromMe: false }, message: q.message }
+    : ctx.msg;
   try {
     const buf = await downloadMedia(ctx, sourceMsg, media);
     if (!buf?.length) throw new Error('empty');
     return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
   } catch { await fail(ctx, 'Could not download that media. Try sending it again.'); return null; }
+}
+// Download one pickReplyMedia() result (quoted or attached). Null on failure.
+async function bufferOfPicked(ctx, picked) {
+  if (!picked || picked.mismatch) return null;
+  const { media, quoted: q } = picked;
+  const sourceMsg = q
+    ? { key: { remoteJid: q.remoteJid || ctx.jid, id: q.id, participant: q.participant, fromMe: false }, message: q.message }
+    : ctx.msg;
+  try {
+    const buf = await downloadMedia(ctx, sourceMsg, media);
+    if (!buf?.length) return null;
+    return Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  } catch { return null; }
 }
 function targetsOf(ctx) {
   const mentioned = contextInfo(ctx).mentionedJid || [];
@@ -317,7 +340,7 @@ function def(category, name, description, usageText, run, aliases = []) {
 export function countCommands() { return COMMANDS.length; }
 const inCategory = cat => COMMANDS.filter(c => c.category === cat);
 
-const CATEGORY_ICONS = { General:'🌐', AI:'🤖', Group:'👥', Media:'🎬', 'Fun & Games':'🎮',
+const CATEGORY_ICONS = { General:'🌐', AI:'🤖', Group:'👥', Media:'🎬', Fun:'😂', Games:'🎮',
   Tools:'🛠️', Converters:'🔄', Math:'🧮', Clocks:'🕐', 'Search & Info':'🔎', Sports:'⚽',
   Anime:'🌸', 'Text Effects':'✨', Logo:'🎨', Education:'🎓', Religion:'🕌', Health:'❤️',
   Finance:'💰', Science:'🔬', Geography:'🌍', RPG:'⚔️', Canvas:'🖼️', Islamic:'☪️', Sticker:'🏷️', Download:'⬇️', Automation:'🛡️', Owner:'👑' };
@@ -375,10 +398,10 @@ function menuImage(ctx) {
   return menuImageCache;
 }
 // Main menu list: every category + Ping/Alive below. Tapping a row runs it.
-export function menuListContent(ctx) {
+export function menuListContent(ctx, body = 'Choose a menu 👇') {
   return { list: {
     title: `${botName(ctx)} Menu`,
-    body: 'Choose a menu 👇',
+    body,
     footer: setting(ctx, 'siteDomain', 'xbot.lupinverse.site'),
     buttonText: '📋 Open menu',
     sections: [
@@ -395,17 +418,20 @@ export function menuListContent(ctx) {
     ],
   } };
 }
-// Menu as XBOT image + INFO BOT caption, then the category list (main menu)
-// or Menu/Ping/Alive buttons (category menu). Forwarded-from-channel context.
+// ONE menu message only. Buttons ON: main menu is a single list message
+// (full INFO BOT text as body, categories + Ping/Alive rows) — never a
+// plain image menu plus a second buttons/list menu. Buttons OFF: single
+// XBOT image + INFO BOT caption. Category menu: single interactive
+// message with image header + Menu/Ping/Alive buttons when ON.
 export async function sendMenu(ctx, text, { main = false } = {}) {
   const img = menuImage(ctx);
   const mentions = userPart(ctx.sender) ? [toJid(ctx.sender)] : undefined;
   if (main) {
-    if (img) await sendRaw(ctx, { image: img, caption: text, mentions });
-    else await sendRaw(ctx, { text, mentions });
-    if (!buttonsEnabled(ctx)) return;
-    try { return await sendRaw(ctx, { ...menuListContent(ctx), mentions }); }
-    catch { return; } // menu image already delivered; list is a bonus
+    if (!buttonsEnabled(ctx)) {
+      return sendRaw(ctx, img ? { image: img, caption: text, mentions } : { text, mentions });
+    }
+    try { return await sendRaw(ctx, { ...menuListContent(ctx, text), mentions }); }
+    catch { return sendRaw(ctx, img ? { image: img, caption: text, mentions } : { text, mentions }); }
   }
   const buttons = [quickButton('menu', '📋 Menu'), quickButton('ping', '🏓 Ping'), quickButton('alive', '🟢 Alive')];
   if (!buttonsEnabled(ctx)) return sendRaw(ctx, img ? { image: img, caption: text, mentions } : { text, mentions });
@@ -449,13 +475,77 @@ for (const cat of CATEGORIES) {
   const slug = cat.split(' ')[0].toLowerCase().replace(/[^a-z]/g, '');
   def('General', `${slug}menu`, `Show the ${cat} menu`, `${slug}menu`, ctx => reply(ctx, categoryMenu(ctx, cat)));
 }
-def('General', 'ping', 'Check the bot is responding', 'ping', async ctx => {
-  const t = Date.now();
-  await reply(ctx, 'Pong!');
-  return reply(ctx, `Response time: ${Date.now() - t} ms`);
-});
+def('General', 'ping', 'Check the bot is responding', 'ping', ctx =>
+  reply(ctx, `🏓 Pong!\nUptime: ${uptimeText()} · Commands: ${countCommands()}`));
 def('General', 'alive', 'Check the bot is online', 'alive', ctx =>
   reply(ctx, box(botName(ctx), ['Status: Online', `Uptime: ${uptimeText()}`, `Commands: ${countCommands()}`])));
+
+// ---------- .testall: engine self-tests, report only, nothing destructive ----------
+export function runSelfTests() {
+  const results = [];
+  const check = (name, fn) => {
+    try { results.push({ name, pass: fn() === true }); }
+    catch { results.push({ name, pass: false }); }
+  };
+  const img = { imageMessage: { mimetype: 'image/jpeg', url: 'x', mediaKey: 'k' } };
+  const quote = (quotedMessage, wrap) => {
+    const inner = { extendedTextMessage: { text: '.stickerpack',
+      contextInfo: { stanzaId: 'q1', participant: '255700000002@s.whatsapp.net', quotedMessage } } };
+    return wrap ? { [wrap]: { message: inner } } : inner;
+  };
+  check('quoted image (plain reply)', () => pickReplyMedia(quote(img), ['imageMessage'])?.media.type === 'imageMessage');
+  check('quoted image (ephemeral chat)', () => pickReplyMedia(quote(img, 'ephemeralMessage'), ['imageMessage'])?.media.type === 'imageMessage');
+  check('quoted view-once image', () => pickReplyMedia(
+    quote({ viewOnceMessageV2: { message: img } }), ['imageMessage'])?.media.viewOnce === true);
+  check('quoted document-with-caption', () => pickReplyMedia(
+    quote({ documentWithCaptionMessage: { message: { documentMessage: { mimetype: 'image/png', caption: 'x' } } } }),
+    ['imageMessage'])?.media.type === 'documentMessage');
+  check('quoted voice note', () => pickReplyMedia(
+    quote({ audioMessage: { mimetype: 'audio/ogg', ptt: true } }), ['audioMessage'])?.media.type === 'audioMessage');
+  check('quoted status video', () => pickReplyMedia(
+    quote({ groupStatusMessageV2: { message: { videoMessage: { mimetype: 'video/mp4' } } } }),
+    ['videoMessage'])?.media.type === 'videoMessage');
+  check('image caption command', () => messageText({ imageMessage: { caption: '.stickerpack' } }) === '.stickerpack'
+    && pickReplyMedia({ imageMessage: { caption: '.stickerpack', mimetype: 'image/jpeg' } }, ['imageMessage'])?.media.type === 'imageMessage');
+  check('ephemeral caption command', () => messageText(
+    { ephemeralMessage: { message: { imageMessage: { caption: '.ocr' } } } }) === '.ocr');
+  check('contextInfo on location reply', () => quotedOfMessage(
+    { locationMessage: { degreesLatitude: 1, degreesLongitude: 2,
+      contextInfo: { stanzaId: 'q2', quotedMessage: img } } })?.id === 'q2');
+  check('dedupe blocks repeat', () => {
+    _resetDedupe();
+    const m = { key: { remoteJid: '2557@s.whatsapp.net', id: 'selftest1' } };
+    return claimMessage('selftest', m) === true && claimMessage('selftest', m) === false;
+  });
+  check('old message ignored', () => isFreshMessage(
+    { messageTimestamp: Math.floor(Date.now() / 1000) - 3600 }, 'notify') === false);
+  check('menu command count', () => countCommands() >= 1000);
+  check('no duplicate command names', () => {
+    const names = COMMANDS.flatMap(c => [c.name, ...(c.aliases || [])]);
+    return new Set(names).size === names.length;
+  });
+  check('antibug detects invisible flood', () => Boolean(detectBugMessage(
+    { message: { conversation: '\u200B'.repeat(50) } })));
+  check('antibug allows normal text', () => detectBugMessage(
+    { message: { conversation: 'habari yako rafiki' } }) === null);
+  check('antilink detection', () => evaluateGroupMessage({
+    settings: { group_antilink: { '1@g.us': true } }, jid: '1@g.us',
+    sender: '255700000002@s.whatsapp.net',
+    msg: { message: { conversation: 'join https://chat.whatsapp.com/abc' } },
+  })?.feature === 'antilink');
+  const passed = results.filter(r => r.pass).length;
+  return { results, passed, total: results.length };
+}
+def('General', 'testall', 'Run bot engine self-tests and report pass/fail', 'testall', ctx => {
+  const { results, passed, total } = runSelfTests();
+  const lines = results.map(r => `${r.pass ? '✅' : '❌'} ${r.name}`);
+  return reply(ctx, treeBox(`🧪 ${botName(ctx)} SELF-TEST ${passed}/${total}`, [
+    ...lines.map(l => `𖣘 ➤ ${l}`),
+    '',
+    treeRow('COMMANDS', countCommands()),
+    treeRow('RESULT', passed === total ? 'ALL PASS ✅' : `${total - passed} FAILED ❌`),
+  ]));
+}, ['selftest', 'testbot']);
 def('General', 'botinfo', 'Bot name, prefix, uptime and command count', 'botinfo', ctx =>
   reply(ctx, box(botName(ctx), [
     `Prefix: ${prefixOf(ctx)}`, `Commands: ${countCommands()}`, `Uptime: ${uptimeText()}`,
@@ -948,9 +1038,9 @@ const maxDownloadMb = ctx => Number(setting(ctx, 'maxDownloadMb', 50)) || 50;
 const sizeText = buffer => `${(buffer.length / 1048576).toFixed(1)} MB`;
 
 async function quotedMedia(ctx, kinds, hint) {
-  const q = quotedOf(ctx);
-  const media = q ? mediaOf(q.message) : mediaOf(ctx.msg?.message);
-  if (!media || (kinds && !kinds.includes(media.type))) { await fail(ctx, hint); return null; }
+  const picked = pickReplyMedia(ctx.msg?.message, kinds);
+  if (!picked || picked.mismatch) { await fail(ctx, hint); return null; }
+  const { media, quoted: q } = picked;
   const buf = await quotedBuffer(ctx, kinds, hint);
   if (!buf) return null;
   if (buf.length > 64 * 1024 * 1024) { await fail(ctx, 'That media is too large to convert (max 64 MB).'); return null; }
@@ -1022,6 +1112,183 @@ def('Media', 'tosticker', 'Turn a quoted image/video into a sticker', 'tosticker
     return send(ctx, { sticker: out });
   } catch (err) { return fail(ctx, err.message); }
 });
+// ---------- sound sticker (native audioStickerMessage, field 134) ----------
+// Separate command: quote a video (its own sound is used), or send an image
+// with this caption while quoting an audio/voice note (image + audio pair).
+def('Sticker', 'soundsticker', 'Make a native sticker with sound from a quoted video, or image plus audio',
+  'soundsticker (quote a video; or image caption quoting audio)', async ctx => {
+    const message = ctx.msg?.message;
+    const videoPicked = pickReplyMedia(message, ['videoMessage']);
+    const imagePicked = pickReplyMedia(message, ['imageMessage']);
+    const audioPicked = pickReplyMedia(message, ['audioMessage']);
+    const has = p => p && !p.mismatch;
+    try {
+      let made;
+      if (has(videoPicked)) {
+        const video = await bufferOfPicked(ctx, videoPicked);
+        if (!video) return fail(ctx, 'Could not download that video. Try sending it again.');
+        if (video.length > 64 * 1024 * 1024) return fail(ctx, 'That video is too large (max 64 MB).');
+        made = await makeSoundSticker({ video },
+          { packName: botName(ctx), publisher: setting(ctx, 'ownerName', 'MICKNELLA') });
+      } else if (has(imagePicked) && has(audioPicked)) {
+        const [image, audio] = await Promise.all([
+          bufferOfPicked(ctx, imagePicked), bufferOfPicked(ctx, audioPicked)]);
+        if (!image || !audio) return fail(ctx, 'Could not download that image/audio. Try sending them again.');
+        made = await makeSoundSticker({ image, audio },
+          { packName: botName(ctx), publisher: setting(ctx, 'ownerName', 'MICKNELLA') });
+      } else {
+        return fail(ctx, 'Quote a video with sound, then send .soundsticker — or send an image with caption .soundsticker while quoting an audio.');
+      }
+      // Baileys 7.3: { sticker, sound } uploads both files and wraps them in
+      // audioStickerMessage (field 134) with stickerMessage.audioMessage (26).
+      return send(ctx, { sticker: made.sticker, sound: made.sound, isAnimated: true });
+    } catch (err) { return fail(ctx, err.message); }
+  }, ['audiosticker', 'stickerwithsound']);
+
+// ---------- video notes (round PTV) — separate target commands ----------
+// .videonote here; .videonoteto any target; .videonoteperson /
+// .videonotegroup / .videonotechannel one target kind each;
+// .sendvideonote person|group|channel <target>. Target sends are owner-only
+// so other people cannot make the bot number message strangers/groups.
+async function videoNoteBuffer(ctx) {
+  const got = await quotedMedia(ctx, ['videoMessage'],
+    'Quote a video, then send this command to make a round video note.');
+  if (!got) return null;
+  try {
+    return await convertMedia(got.buf, 'mp4', (input, output) => ['-i', input, '-t', '60',
+      '-vf', 'scale=480:480:force_original_aspect_ratio=increase,crop=480:480,fps=30',
+      '-codec:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', 'baseline',
+      '-codec:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', output]);
+  } catch (err) { await fail(ctx, err.message); return null; }
+}
+async function sendVideoNoteTo(ctx, targetJid, label) {
+  const video = await videoNoteBuffer(ctx);
+  if (!video) return;
+  try {
+    // Channel posts go plain (no forwarded-from-channel context on a channel).
+    if (String(targetJid).endsWith('@newsletter')) {
+      await ctx.sock.sendMessage(targetJid, { video, ptv: true });
+    } else {
+      await sendRaw(ctx, { video, ptv: true }, targetJid);
+    }
+  } catch {
+    return fail(ctx, `Could not send the video note to ${label}. The bot may not be a member/admin there, or the target is invalid.`);
+  }
+  if (targetJid !== ctx.jid) return reply(ctx, `✅ Round video note sent to ${label}.`);
+  return undefined;
+}
+async function personTarget(ctx, raw) {
+  const number = normalizePhone(String(raw || '').replace(/^@/, ''));
+  if (!number) { await fail(ctx, 'Send a valid WhatsApp number with country code, e.g. .videonoteperson +255712345678 (quote a video)'); return null; }
+  if (typeof ctx.sock.onWhatsApp === 'function') {
+    try {
+      const [hit] = await ctx.sock.onWhatsApp(number) || [];
+      if (hit && hit.exists === false) { await fail(ctx, `+${number} is not on WhatsApp.`); return null; }
+      if (hit?.jid) return { jid: hit.jid, label: `+${number}` };
+    } catch { /* fall through to the plain JID */ }
+  }
+  return { jid: `${number}@s.whatsapp.net`, label: `+${number}` };
+}
+async function groupTarget(ctx, raw) {
+  const text = String(raw || '').trim();
+  if (/^\d+@g\.us$/.test(text)) return { jid: text, label: 'that group' };
+  const code = text.match(/chat\.whatsapp\.com\/([A-Za-z0-9]{10,})/)?.[1]
+    || (/^[A-Za-z0-9]{10,}$/.test(text) ? text : null);
+  if (!code) { await fail(ctx, 'Send a group invite link, e.g. .videonotegroup https://chat.whatsapp.com/XXXX (quote a video)'); return null; }
+  try {
+    const info = await ctx.sock.groupGetInviteInfo(code);
+    const jid = info?.id;
+    if (!jid) throw new Error('no group id');
+    const me = userPart(ctx.sock?.user?.id || ctx.session?.number);
+    const participants = info.participants || [];
+    const isMember = participants.some(p =>
+      [p.id, p.jid, p.phoneNumber, p.lid].filter(Boolean).some(id => userPart(id) === me));
+    if (participants.length && !isMember && typeof ctx.sock.groupAcceptInvite === 'function') {
+      await ctx.sock.groupAcceptInvite(code); // joining is how the bot can post there
+    }
+    return { jid, label: info.subject ? `group "${info.subject}"` : 'that group' };
+  } catch {
+    await fail(ctx, 'Could not read that group link. It may be invalid or expired.');
+    return null;
+  }
+}
+async function channelTarget(ctx, raw) {
+  const text = String(raw || '').trim();
+  if (/^\d+@newsletter$/.test(text)) return { jid: text, label: 'that channel' };
+  if (!text || /^channel$/i.test(text)) {
+    const main = setting(ctx, 'mainChannel', {}) || setting(ctx, 'main_channel', {}) || {};
+    if (main.jid) return { jid: main.jid, label: main.name ? `channel "${main.name}"` : 'the main channel' };
+    if (!main.invite) { await fail(ctx, 'No main channel is set. Send a channel link instead.'); return null; }
+    const resolved = await resolveChannel(ctx.sock, main).catch(() => null);
+    if (resolved?.jid) return { jid: resolved.jid, label: resolved.name ? `channel "${resolved.name}"` : 'the main channel' };
+    await fail(ctx, 'Main channel is not resolved yet. Connect the bot first, or send the channel link.');
+    return null;
+  }
+  const code = parseChannelInvite(text);
+  if (!code) { await fail(ctx, 'Send a channel link, e.g. .videonotechannel https://whatsapp.com/channel/XXXX (quote a video)'); return null; }
+  const resolved = await resolveChannel(ctx.sock, { invite: text }).catch(() => null);
+  if (!resolved?.jid) { await fail(ctx, 'Could not resolve that channel link.'); return null; }
+  return { jid: resolved.jid, label: resolved.name ? `channel "${resolved.name}"` : 'that channel' };
+}
+// Any target: number / @mention / group link / channel link / raw JID.
+async function anyVideoNoteTarget(ctx, raw) {
+  const text = String(raw || '').trim();
+  if (!text) {
+    await usage(ctx, 'videonoteto <number|group link|channel link> (quote a video)');
+    return null;
+  }
+  if (/chat\.whatsapp\.com\/|@g\.us$/.test(text)) return groupTarget(ctx, text);
+  if (/whatsapp\.com\/channel\/|@newsletter$|^channel$/i.test(text)) return channelTarget(ctx, text);
+  return personTarget(ctx, text);
+}
+def('Media', 'videonote', 'Turn a quoted video into a round video note in this chat',
+  'videonote (quote a video)', ctx => sendVideoNoteTo(ctx, ctx.jid, 'this chat'), ['ptv', 'roundvideo']);
+def('Media', 'videonoteto', 'Send a round video note from a quoted video to a number, group link or channel',
+  'videonoteto <number|group link|channel link> (quote a video)', async ctx => {
+    if (!(await requireOwner(ctx))) return;
+    const target = await anyVideoNoteTarget(ctx, ctx.argText);
+    if (target) return sendVideoNoteTo(ctx, target.jid, target.label);
+    return undefined;
+  });
+def('Media', 'videonoteperson', 'Send a round video note from a quoted video to a person by number',
+  'videonoteperson <number> (quote a video)', async ctx => {
+    if (!(await requireOwner(ctx))) return;
+    const target = await personTarget(ctx, ctx.argText);
+    if (target) return sendVideoNoteTo(ctx, target.jid, target.label);
+    return undefined;
+  });
+def('Media', 'videonotegroup', 'Send a round video note from a quoted video to a group by invite link',
+  'videonotegroup <group link> (quote a video)', async ctx => {
+    if (!(await requireOwner(ctx))) return;
+    const target = await groupTarget(ctx, ctx.argText);
+    if (target) return sendVideoNoteTo(ctx, target.jid, target.label);
+    return undefined;
+  });
+def('Media', 'videonotechannel', 'Send a round video note from a quoted video to a WhatsApp channel',
+  'videonotechannel [channel link] (quote a video)', async ctx => {
+    if (!(await requireOwner(ctx))) return;
+    const target = await channelTarget(ctx, ctx.argText);
+    if (target) return sendVideoNoteTo(ctx, target.jid, target.label);
+    return undefined;
+  });
+def('Media', 'sendvideonote', 'Send a round video note to a person, group or channel by target type',
+  'sendvideonote person|group|channel <target> (quote a video)', async ctx => {
+    if (!(await requireOwner(ctx))) return;
+    const [kind, ...rest] = ctx.args || [];
+    const raw = rest.join(' ').trim();
+    const target = kind === 'person' ? await personTarget(ctx, raw)
+      : kind === 'group' ? await groupTarget(ctx, raw)
+        : kind === 'channel' ? await channelTarget(ctx, raw)
+          : null;
+    if (!target) {
+      if (!['person', 'group', 'channel'].includes(kind)) {
+        return usage(ctx, 'sendvideonote person +255712345678 | group <link> | channel <link> (quote a video)');
+      }
+      return undefined;
+    }
+    return sendVideoNoteTo(ctx, target.jid, target.label);
+  });
+
 def('Media', 'todocument', 'Send quoted media as a document file', 'todocument (quote media)', async ctx => {
   const got = await quotedMedia(ctx, null, 'Quote a photo, video or audio, then send this command.');
   if (!got) return;
@@ -1182,7 +1449,7 @@ def('Media', 'screenshot', 'Screenshot a website', 'screenshot <website link>', 
   } catch (err) { return fail(ctx, err.message || 'Screenshot failed.'); }
 }, ['ss', 'ssweb', 'webshot']);
 
-// ---------- Fun & Games ----------
+// ---------- Fun / Games (separate categories) ----------
 const JOKES = [
   'Why did the scarecrow win an award? Because he was outstanding in his field.',
   'I told my computer I needed a break, and now it will not stop sending me KitKat ads.',
@@ -1290,26 +1557,30 @@ const MOTIVATION = [
 ];
 const gameKey = ctx => `${ctx.jid}:${ctx.sender}`;
 // Live games: HTML card inside the chat bubble (GenAI primitive), NOT a
-// website. Card cannot talk back; if relay fails, fall back to text/buttons.
+// website. ONE message per game command: the live card only. A text/board
+// version is sent ONLY as fallback when the card relay fails — never both.
+async function trySendLiveCard(ctx, game) {
+  if (!LIVE_GAMES.includes(game.slug)) return false;
+  try {
+    const sendCard = ctx.sendLiveCard || ((sock, jid, html, opts) => sendLiveCard(sock, jid, html, opts));
+    await sendCard(ctx.sock, ctx.jid, gameCardHtml(game.slug),
+      { title: `${game.icon} ${game.name} · XBOT` });
+    return true;
+  } catch { return false; }
+}
 async function sendGameLink(ctx, game) {
-  if (LIVE_GAMES.includes(game.slug)) {
-    try {
-      const sendCard = ctx.sendLiveCard || ((sock, jid, html, opts) => sendLiveCard(sock, jid, html, opts));
-      return await sendCard(ctx.sock, ctx.jid, gameCardHtml(game.slug),
-        { title: `${game.icon} ${game.name} · XBOT` });
-    } catch { /* fall through to fallback below */ }
-  }
+  if (await trySendLiveCard(ctx, game)) return;
   const body = `${game.icon} *${game.name}*\n${game.tag}\nLive card could not load on this chat.`;
   return reply(ctx, body, { noButtons: true });
 }
 const liveGame = slug => ctx => sendGameLink(ctx, GAMES.find(g => g.slug === slug));
-def('Fun & Games', 'dice', 'Roll a dice (or many: dice 3)', 'dice [count]', ctx => {
+def('Games', 'dice', 'Roll a dice (or many: dice 3)', 'dice [count]', ctx => {
   const n = clamp(parseInt(ctx.args[0], 10) || 1, 1, 10);
   const rolls = Array.from({ length: n }, () => randInt(1, 6));
   return reply(ctx, `🎲 ${rolls.join(' + ')}${n > 1 ? ` = ${rolls.reduce((a, b) => a + b, 0)}` : ''}`);
 }, ['roll']);
-def('Fun & Games', 'coin', 'Flip a coin', 'coin', ctx => reply(ctx, `🪙 ${pick(['Heads', 'Tails'])}`), ['coinflip', 'flip']);
-def('Fun & Games', 'rps', 'Rock, paper, scissors vs the bot', 'rps rock|paper|scissors', ctx => {
+def('Games', 'coin', 'Flip a coin', 'coin', ctx => reply(ctx, `🪙 ${pick(['Heads', 'Tails'])}`), ['coinflip', 'flip']);
+def('Games', 'rps', 'Rock, paper, scissors vs the bot', 'rps rock|paper|scissors', ctx => {
   const mine = (ctx.args[0] || '').toLowerCase();
   const options = ['rock', 'paper', 'scissors'];
   if (!options.includes(mine)) return usage(ctx, 'rps rock|paper|scissors');
@@ -1318,23 +1589,23 @@ def('Fun & Games', 'rps', 'Rock, paper, scissors vs the bot', 'rps rock|paper|sc
   const result = mine === bot ? 'Draw!' : beats[mine] === bot ? 'You win! 🎉' : 'Bot wins!';
   return reply(ctx, `You: ${mine}\n${botName(ctx)}: ${bot}\n${result}`);
 });
-def('Fun & Games', 'trivia', 'Answer a trivia question', 'trivia', ctx => {
+def('Games', 'trivia', 'Answer a trivia question', 'trivia', ctx => {
   const [q, a] = pick(TRIVIA);
   state.games.set(gameKey(ctx), { kind: 'trivia', answer: a });
   return reply(ctx, `🧠 ${q}\nReply with ${prefixOf(ctx)}answer <your answer>`);
 });
-def('Fun & Games', 'riddle', 'Solve a riddle', 'riddle', ctx => {
+def('Games', 'riddle', 'Solve a riddle', 'riddle', ctx => {
   const [q, a] = pick(RIDDLES);
   state.games.set(gameKey(ctx), { kind: 'riddle', answer: a });
   return reply(ctx, `🤔 ${q}\nReply with ${prefixOf(ctx)}answer <your answer>`);
 });
-def('Fun & Games', 'mathquiz', 'Quick maths quiz', 'mathquiz', ctx => {
+def('Games', 'mathquiz', 'Quick maths quiz', 'mathquiz', ctx => {
   const a = randInt(2, 50); const b = randInt(2, 50); const op = pick(['+', '-', 'x']);
   const answer = op === '+' ? a + b : op === '-' ? a - b : a * b;
   state.games.set(gameKey(ctx), { kind: 'mathquiz', answer: String(answer) });
   return reply(ctx, `🧮 What is ${a} ${op} ${b}?\nReply with ${prefixOf(ctx)}answer <number>`);
 });
-def('Fun & Games', 'answer', 'Answer the current trivia/riddle/math quiz', 'answer <your answer>', ctx => {
+def('Games', 'answer', 'Answer the current trivia/riddle/math quiz', 'answer <your answer>', ctx => {
   const game = state.games.get(gameKey(ctx));
   if (!game?.answer) return fail(ctx, `No question waiting. Start one with ${prefixOf(ctx)}trivia, ${prefixOf(ctx)}riddle or ${prefixOf(ctx)}mathquiz`);
   if (!ctx.argText) return usage(ctx, 'answer <your answer>');
@@ -1343,18 +1614,18 @@ def('Fun & Games', 'answer', 'Answer the current trivia/riddle/math quiz', 'answ
   if (correct) state.games.delete(gameKey(ctx));
   return reply(ctx, correct ? '✅ Correct! Well done.' : '❌ Not quite. Try again.');
 });
-def('Fun & Games', 'truth', 'Truth or dare: truth question', 'truth', ctx => reply(ctx, `🤫 Truth: ${pick(TRUTHS)}`));
-def('Fun & Games', 'dare', 'Truth or dare: dare challenge', 'dare', ctx => reply(ctx, `🔥 Dare: ${pick(DARES)}`));
-def('Fun & Games', 'joke', 'Get a random joke', 'joke', ctx => reply(ctx, `😂 ${pick(JOKES)}`));
-def('Fun & Games', 'quote', 'Get an inspiring quote', 'quote', ctx => reply(ctx, pick(QUOTES)));
-def('Fun & Games', 'fact', 'Get a random fact', 'fact', ctx => reply(ctx, `💡 ${pick(FACTS)}`));
-def('Fun & Games', '8ball', 'Magic 8-ball answers your question', '8ball <question>', ctx => {
+def('Fun', 'truth', 'Truth or dare: truth question', 'truth', ctx => reply(ctx, `🤫 Truth: ${pick(TRUTHS)}`));
+def('Fun', 'dare', 'Truth or dare: dare challenge', 'dare', ctx => reply(ctx, `🔥 Dare: ${pick(DARES)}`));
+def('Fun', 'joke', 'Get a random joke', 'joke', ctx => reply(ctx, `😂 ${pick(JOKES)}`));
+def('Fun', 'quote', 'Get an inspiring quote', 'quote', ctx => reply(ctx, pick(QUOTES)));
+def('Fun', 'fact', 'Get a random fact', 'fact', ctx => reply(ctx, `💡 ${pick(FACTS)}`));
+def('Fun', '8ball', 'Magic 8-ball answers your question', '8ball <question>', ctx => {
   if (!ctx.argText) return usage(ctx, '8ball <question>');
   const answers = ['Yes, definitely.', 'Most likely.', 'Signs point to yes.', 'Ask again later.', 'Cannot predict now.', 'Do not count on it.', 'My reply is no.', 'Outlook not so good.', 'It is certain.', 'Very doubtful.'];
   return reply(ctx, `🎱 ${answers[hashCode(ctx.argText.toLowerCase()) % answers.length]}`);
 });
 function rateCommand(name, label, emoji) {
-  def('Fun & Games', name, `Rate ${label} out of 100`, `${name} [name]`, ctx => {
+  def('Fun', name, `Rate ${label} out of 100`, `${name} [name]`, ctx => {
     const who = ctx.argText || `@${userPart(ctx.sender)}`;
     const score = hashCode(`${name}:${who.toLowerCase()}`) % 101;
     const mentions = ctx.argText ? [] : [ctx.sender];
@@ -1367,33 +1638,34 @@ rateCommand('cool', 'coolness', '😎');
 rateCommand('cute', 'cuteness', '🥰');
 rateCommand('smart', 'smartness', '📚');
 rateCommand('funny', 'funniness', '🤣');
-def('Fun & Games', 'ship', 'Love compatibility between two names', 'ship <name1> <name2>', ctx => {
+def('Fun', 'ship', 'Love compatibility between two names', 'ship <name1> <name2>', ctx => {
   if (ctx.args.length < 2) return usage(ctx, 'ship <name1> <name2>');
   const [a, b] = ctx.args;
   const score = hashCode(`${a.toLowerCase()}+${b.toLowerCase()}`) % 101;
   const bar = '❤️'.repeat(Math.round(score / 20)) || '💔';
   return reply(ctx, `💘 ${a} + ${b}\nCompatibility: ${score}% ${bar}`);
 }, ['love', 'compatibility']);
-def('Fun & Games', 'pick', 'Pick one option at random', 'pick a, b, c', ctx => {
+def('Fun', 'pick', 'Pick one option at random', 'pick a, b, c', ctx => {
   const options = (ctx.argText || '').split(/[,\n]/).map(s => s.trim()).filter(Boolean);
   if (options.length < 2) return usage(ctx, 'pick option1, option2, option3');
   return reply(ctx, `🎯 I pick: ${pick(options)}`);
 }, ['choose']);
-def('Fun & Games', 'randomnumber', 'Random number in a range', 'randomnumber [min] [max]', ctx => {
+def('Fun', 'randomnumber', 'Random number in a range', 'randomnumber [min] [max]', ctx => {
   let [min, max] = ctx.args.map(Number);
   if (!Number.isFinite(min)) { min = 1; max = 100; }
   if (!Number.isFinite(max)) { max = min; min = 1; }
   if (min > max) [min, max] = [max, min];
   return reply(ctx, `🔢 ${randInt(Math.ceil(min), Math.floor(max))}`);
 }, ['random']);
-def('Fun & Games', 'slots', 'Live slots game + quick spin in chat', 'slots', async ctx => {
+def('Games', 'slots', 'Live slots game in chat', 'slots', async ctx => {
+  // Live card only; the text spin is fallback only if the card fails.
+  if (await trySendLiveCard(ctx, GAMES.find(g => g.slug === 'slots'))) return;
   const icons = ['🍒', '🍋', '🍇', '⭐', '💎', '7️⃣'];
   const roll = [pick(icons), pick(icons), pick(icons)];
   const win = roll[0] === roll[1] && roll[1] === roll[2] ? '🎉 JACKPOT!' : new Set(roll).size === 2 ? '✨ Two of a kind!' : 'No win. Try again!';
-  await reply(ctx, `🎰 ${roll.join(' | ')}\n${win}`);
-  return sendGameLink(ctx, GAMES.find(g => g.slug === 'slots'));
+  return reply(ctx, `🎰 ${roll.join(' | ')}\n${win}`);
 });
-def('Fun & Games', 'guess', 'Guess the number game (1-100)', 'guess [number]', ctx => {
+def('Games', 'guess', 'Guess the number game (1-100)', 'guess [number]', ctx => {
   const key = `${gameKey(ctx)}:guess`;
   let game = state.games.get(key);
   const n = parseInt(ctx.args[0], 10);
@@ -1406,7 +1678,7 @@ def('Fun & Games', 'guess', 'Guess the number game (1-100)', 'guess [number]', c
   if (n === game.target) { state.games.delete(key); return reply(ctx, `🎉 Correct! It was ${n}. Tries: ${game.tries}`); }
   return reply(ctx, n < game.target ? '⬆️ Higher.' : '⬇️ Lower.');
 });
-def('Fun & Games', 'hangman', 'Hangman word game', 'hangman [letter]', ctx => {
+def('Games', 'hangman', 'Hangman word game', 'hangman [letter]', ctx => {
   const key = `${gameKey(ctx)}:hangman`;
   let game = state.games.get(key);
   const letter = (ctx.args[0] || '').toLowerCase();
@@ -1424,7 +1696,7 @@ def('Fun & Games', 'hangman', 'Hangman word game', 'hangman [letter]', ctx => {
   if (game.wrong >= 6) { state.games.delete(key); return reply(ctx, `💀 Game over. The word was ${game.word}.`); }
   return reply(ctx, `${shown}\nWrong guesses: ${game.wrong}/6`);
 });
-def('Fun & Games', 'tictactoe', 'Live Tic Tac Toe + play with buttons in chat', 'ttt [1-9]', async ctx => {
+def('Games', 'tictactoe', 'Live Tic Tac Toe card in chat', 'ttt [1-9]', async ctx => {
   const key = `${gameKey(ctx)}:ttt`;
   let board = state.games.get(key);
   const pos = parseInt(ctx.args[0], 10) - 1;
@@ -1441,22 +1713,23 @@ def('Fun & Games', 'tictactoe', 'Live Tic Tac Toe + play with buttons in chat', 
         note = w === 'X' ? '🎉 You win!' : w === 'O' ? '🤖 Bot wins!' : '🤝 Draw!'; }
     }
   }
+  // Live HTML card ONLY — no number/text board duplicate. The board below
+  // is fallback only, sent once if the card relay fails.
+  if (await trySendLiveCard(ctx, GAMES.find(g => g.slug === 'ttt'))) return;
   const body = `❌⭕ *Tic Tac Toe*\n\n${tttDraw(board)}\n\n${note}`;
   const free = board.map((c, i) => (c ? null : i)).filter(i => i !== null);
   const finished = !free.length || /win|Draw/.test(note);
   if (buttonsEnabled(ctx) && !finished) {
     const buttons = free.map(i => quickButton(`ttt ${i + 1}`, `${i + 1}`));
     try {
-      await sendRaw(ctx, { interactive: { body, footer: `${botName(ctx)} Games`, nativeFlow: { buttons } } });
-    } catch { await reply(ctx, `${body}\nPlay: ${prefixOf(ctx)}ttt <1-9>`, { noButtons: true }); }
-  } else {
-    await reply(ctx, finished ? body : `${body}\nPlay: ${prefixOf(ctx)}ttt <1-9>`,
-      finished ? {} : { noButtons: true });
+      return await sendRaw(ctx, { interactive: { body, footer: `${botName(ctx)} Games`, nativeFlow: { buttons } } });
+    } catch { return reply(ctx, `${body}\nPlay: ${prefixOf(ctx)}ttt <1-9>`, { noButtons: true }); }
   }
-  if (fresh) await sendGameLink(ctx, GAMES.find(g => g.slug === 'ttt'));
+  return reply(ctx, finished ? body : `${body}\nPlay: ${prefixOf(ctx)}ttt <1-9>`,
+    finished ? {} : { noButtons: true });
 }, ['ttt']);
 // Live games hub + one command per game (Open game webview button).
-def('Fun & Games', 'games', 'Live games menu — play inside WhatsApp', 'games', async ctx => {
+def('Games', 'games', 'Live games menu — play inside WhatsApp', 'games', async ctx => {
   const p = prefixOf(ctx);
   const body = treeBox('🎮 LIVE GAMES', [
     ...GAMES.map(g => `𖣘 ➤ ${g.icon} *${g.name}* — ${p}${g.command}`),
@@ -1470,28 +1743,28 @@ def('Fun & Games', 'games', 'Live games menu — play inside WhatsApp', 'games',
   try { return await sendRaw(ctx, content); }
   catch { return reply(ctx, body, { noButtons: true }); }
 }, ['livegames', 'playgames']);
-def('Fun & Games', 'chess', 'Live Chess vs the bot', 'chess', liveGame('chess'));
-def('Fun & Games', 'connect4', 'Live Connect Four vs the bot', 'connect4', liveGame('connect4'), ['c4', 'connectfour']);
-def('Fun & Games', '2048', 'Live 2048 tile game', '2048', liveGame('2048'));
-def('Fun & Games', 'snake', 'Live Snake game', 'snake', liveGame('snake'));
-def('Fun & Games', 'memory', 'Live Memory pairs game', 'memory', liveGame('memory'), ['memorygame']);
-def('Fun & Games', 'mines', 'Live Mines game', 'mines', liveGame('mines'), ['minesweeper']);
-def('Fun & Games', 'roulette', 'Live Roulette game', 'roulette', liveGame('roulette'));
-def('Fun & Games', 'blackjack', 'Live Blackjack vs dealer', 'blackjack', liveGame('blackjack'), ['bj']);
-def('Fun & Games', 'wouldyourather', 'Would-you-rather question', 'wouldyourather', ctx => reply(ctx, `🤔 ${pick(WYR)}`), ['wyr']);
-def('Fun & Games', 'neverhaveiever', 'Never-have-I-ever prompt', 'neverhaveiever', ctx => reply(ctx, `🙊 ${pick(NHIE)}`), ['nhie']);
-def('Fun & Games', 'compliment', 'Get a compliment', 'compliment', ctx => reply(ctx, `💐 ${pick(COMPLIMENTS)}`));
-def('Fun & Games', 'motivation', 'Get a motivation boost', 'motivation', ctx => reply(ctx, `🔥 ${pick(MOTIVATION)}`));
-def('Fun & Games', 'fortune', 'Your fortune for today (for fun)', 'fortune', ctx => {
+def('Games', 'chess', 'Live Chess vs the bot', 'chess', liveGame('chess'));
+def('Games', 'connect4', 'Live Connect Four vs the bot', 'connect4', liveGame('connect4'), ['c4', 'connectfour']);
+def('Games', '2048', 'Live 2048 tile game', '2048', liveGame('2048'));
+def('Games', 'snake', 'Live Snake game', 'snake', liveGame('snake'));
+def('Games', 'memory', 'Live Memory pairs game', 'memory', liveGame('memory'), ['memorygame']);
+def('Games', 'mines', 'Live Mines game', 'mines', liveGame('mines'), ['minesweeper']);
+def('Games', 'roulette', 'Live Roulette game', 'roulette', liveGame('roulette'));
+def('Games', 'blackjack', 'Live Blackjack vs dealer', 'blackjack', liveGame('blackjack'), ['bj']);
+def('Fun', 'wouldyourather', 'Would-you-rather question', 'wouldyourather', ctx => reply(ctx, `🤔 ${pick(WYR)}`), ['wyr']);
+def('Fun', 'neverhaveiever', 'Never-have-I-ever prompt', 'neverhaveiever', ctx => reply(ctx, `🙊 ${pick(NHIE)}`), ['nhie']);
+def('Fun', 'compliment', 'Get a compliment', 'compliment', ctx => reply(ctx, `💐 ${pick(COMPLIMENTS)}`));
+def('Fun', 'motivation', 'Get a motivation boost', 'motivation', ctx => reply(ctx, `🔥 ${pick(MOTIVATION)}`));
+def('Fun', 'fortune', 'Your fortune for today (for fun)', 'fortune', ctx => {
   const fortunes = ['A pleasant surprise is coming your way.', 'Today is a good day to start something new.', 'Money luck is on your side this week.', 'An old friend will bring good news.', 'Take the chance you have been thinking about.', 'Rest today; tomorrow needs your energy.'];
   const today = new Date().toDateString();
   return reply(ctx, `🔮 ${fortunes[hashCode(`${ctx.sender}:${today}`) % fortunes.length]}`);
 });
-def('Fun & Games', 'luck', 'Your luck percentage today', 'luck', ctx => {
+def('Fun', 'luck', 'Your luck percentage today', 'luck', ctx => {
   const score = hashCode(`luck:${ctx.sender}:${new Date().toDateString()}`) % 101;
   return reply(ctx, `🍀 Your luck today: ${score}%`);
 });
-def('Fun & Games', 'horoscope', 'Daily horoscope (for fun)', 'horoscope <sign>', ctx => {
+def('Fun', 'horoscope', 'Daily horoscope (for fun)', 'horoscope <sign>', ctx => {
   const signs = ['aries','taurus','gemini','cancer','leo','virgo','libra','scorpio','sagittarius','capricorn','aquarius','pisces'];
   const sign = (ctx.args[0] || '').toLowerCase();
   if (!signs.includes(sign)) return usage(ctx, `horoscope <${signs.join('|')}>`);
@@ -1499,21 +1772,21 @@ def('Fun & Games', 'horoscope', 'Daily horoscope (for fun)', 'horoscope <sign>',
   const text = moods[hashCode(`${sign}:${new Date().toDateString()}`) % moods.length];
   return reply(ctx, `♈ ${sign[0].toUpperCase() + sign.slice(1)} today: ${text}\n(For fun only.)`);
 });
-def('Fun & Games', 'character', 'What character are you?', 'character [name]', ctx => {
+def('Fun', 'character', 'What character are you?', 'character [name]', ctx => {
   const who = ctx.argText || `@${userPart(ctx.sender)}`;
   const chars = ['The Hero 🦸', 'The Wizard 🧙', 'The Explorer 🧭', 'The Genius 🧠', 'The Comedian 😂', 'The Leader 👑', 'The Artist 🎨', 'The Warrior ⚔️'];
   return reply(ctx, `${who} is: ${chars[hashCode(`char:${who.toLowerCase()}`) % chars.length]}`, { mentions: ctx.argText ? [] : [ctx.sender] });
 });
-def('Fun & Games', 'superpower', 'Get a random superpower', 'superpower', ctx => {
+def('Fun', 'superpower', 'Get a random superpower', 'superpower', ctx => {
   const powers = ['Invisibility', 'Teleportation', 'Reading minds', 'Super speed', 'Flying', 'Time travel', 'Super strength', 'Talking to animals', 'Controlling weather', 'Healing touch'];
   return reply(ctx, `🦸 Your superpower: ${pick(powers)}`);
 });
-def('Fun & Games', 'namegen', 'Generate a cool username', 'namegen [word]', ctx => {
+def('Fun', 'namegen', 'Generate a cool username', 'namegen [word]', ctx => {
   const base = (ctx.argText || pick(['shadow', 'storm', 'pixel', 'nova', 'wolf', 'star', 'king', 'queen'])).replace(/\s+/g, '');
   const suffix = pick(['x', 'pro', 'tz', '254', '99', 'official', 'thegreat', '254tz']);
   return reply(ctx, `🏷️ ${base}${suffix}${randInt(10, 999)}`);
 });
-def('Fun & Games', 'emoji', 'Random emoji', 'emoji', ctx => reply(ctx, pick(['😀','😂','😍','🤔','🔥','🎉','🚀','💎','🦁','🌍','⚽','🎵','🍕','🚗','📱','💡'])));
+def('Fun', 'emoji', 'Random emoji', 'emoji', ctx => reply(ctx, pick(['😀','😂','😍','🤔','🔥','🎉','🚀','💎','🦁','🌍','⚽','🎵','🍕','🚗','📱','💡'])));
 
 // ---------- Tools ----------
 // Safe calculator: recursive-descent parser, never eval.

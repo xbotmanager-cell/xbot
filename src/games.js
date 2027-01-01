@@ -1,7 +1,7 @@
 // XBOT live games catalog. Playable games are sent as live HTML cards
 // inside the chat bubble (src/livecard.js), not website links.
 export const GAMES = [
-  { slug: 'ttt', command: 'ttt', name: 'Tic Tac Toe', icon: '❌', tag: 'Vs bot · buttons in chat too' },
+  { slug: 'ttt', command: 'ttt', name: 'Tic Tac Toe', icon: '❌', tag: 'Vs bot · tap a cell' },
   { slug: 'chess', command: 'chess', name: 'Chess', icon: '♟️', tag: 'Full board vs bot' },
   { slug: 'connect4', command: 'connect4', name: 'Connect Four', icon: '🔴', tag: 'Drop · connect 4' },
   { slug: '2048', command: '2048', name: '2048', icon: '🧩', tag: 'Swipe · merge tiles' },

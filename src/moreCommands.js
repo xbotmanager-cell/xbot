@@ -885,10 +885,10 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
     return `Consumption: ${(litres / km * 100).toFixed(1)} L/100km\nEconomy: ${(km / litres).toFixed(1)} km/L`;
   });
 
-  // ================= Fun & Games (more) =================
+  // ================= Games / Fun (more) =================
   const gameState = new Map();
   const gKey = ctx => `${ctx.jid}:${userPart(ctx.sender)}`;
-  def('Fun & Games', 'wordscramble', 'Unscramble the word game', 'wordscramble [answer]', async ctx => {
+  def('Games', 'wordscramble', 'Unscramble the word game', 'wordscramble [answer]', async ctx => {
     const key = gKey(ctx);
     const current = gameState.get(key);
     if (current && txt(ctx)) {
@@ -900,7 +900,7 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
     gameState.set(key, word);
     return reply(ctx, `🔤 Unscramble: *${scrambled.toUpperCase()}*\nAnswer with .wordscramble <word>`);
   });
-  def('Fun & Games', 'higherlower', 'Higher or lower number game', 'higherlower [guess]', async ctx => {
+  def('Games', 'higherlower', 'Higher or lower number game', 'higherlower [guess]', async ctx => {
     const key = `hl:${gKey(ctx)}`;
     let target = gameState.get(key);
     if (!target || !txt(ctx)) {
@@ -913,7 +913,7 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
     if (guess === target) { gameState.delete(key); return reply(ctx, `🎉 Correct! It was ${target}.`); }
     return reply(ctx, guess < target ? '⬆️ Higher!' : '⬇️ Lower!');
   });
-  def('Fun & Games', 'emojiquiz', 'Guess the movie/phrase from emojis', 'emojiquiz', ctx => {
+  def('Games', 'emojiquiz', 'Guess the movie/phrase from emojis', 'emojiquiz', ctx => {
     const q = pick([
       ['🦁👑', 'The Lion King'], ['🕷️👨', 'Spider-Man'], ['🚢🧊💔', 'Titanic'],
       ['🧙‍♂️💍', 'The Lord of the Rings'], ['🦇👨', 'Batman'], ['🐠🔍', 'Finding Nemo'],
@@ -921,11 +921,11 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
     ]);
     return reply(ctx, `🎬 Guess: ${q[0]}\n\nAnswer: ||${q[1]}||`);
   });
-  def('Fun & Games', 'flagquiz', 'Guess the country from its flag emoji', 'flagquiz', ctx => {
+  def('Games', 'flagquiz', 'Guess the country from its flag emoji', 'flagquiz', ctx => {
     const q = pick([['🇹🇿', 'Tanzania'], ['🇰🇪', 'Kenya'], ['🇺🇬', 'Uganda'], ['🇷🇼', 'Rwanda'], ['🇳🇬', 'Nigeria'], ['🇿🇦', 'South Africa'], ['🇬🇭', 'Ghana'], ['🇪🇹', 'Ethiopia']]);
     return reply(ctx, `🏳️ Which country? ${q[0]}\n\nAnswer: ||${q[1]}||`);
   });
-  def('Fun & Games', 'animalquiz', 'Animal facts quiz', 'animalquiz', ctx => {
+  def('Games', 'animalquiz', 'Animal facts quiz', 'animalquiz', ctx => {
     const q = pick([
       ['Which animal is the largest land mammal?', 'African elephant'],
       ['How many hearts does an octopus have?', '3'],
@@ -935,7 +935,7 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
     ]);
     return reply(ctx, `🐾 ${q[0]}\n\nAnswer: ||${q[1]}||`);
   });
-  def('Fun & Games', 'oddoneout', 'Find the odd one out', 'oddoneout', ctx => {
+  def('Games', 'oddoneout', 'Find the odd one out', 'oddoneout', ctx => {
     const q = pick([
       ['Apple, Banana, Carrot, Mango', 'Carrot (vegetable)'],
       ['Dog, Cat, Eagle, Lion', 'Eagle (bird)'],
@@ -944,7 +944,7 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
     ]);
     return reply(ctx, `🧩 Odd one out: ${q[0]}\n\nAnswer: ||${q[1]}||`);
   });
-  def('Fun & Games', 'memorytest', 'Remember the sequence game', 'memorytest [answer]', async ctx => {
+  def('Games', 'memorytest', 'Remember the sequence game', 'memorytest [answer]', async ctx => {
     const key = `mem:${gKey(ctx)}`;
     const current = gameState.get(key);
     if (current && txt(ctx)) {
@@ -956,23 +956,23 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
     gameState.set(key, seq);
     return reply(ctx, `🧠 Remember this: *${seq}*\nThen answer: .memorytest <numbers>`);
   });
-  def('Fun & Games', 'typingtest', 'Typing speed test sentence', 'typingtest', ctx =>
+  def('Games', 'typingtest', 'Typing speed test sentence', 'typingtest', ctx =>
     reply(ctx, `⌨️ Type this as fast as you can:\n\n"${pick([
       'The quick brown fox jumps over the lazy dog',
       'XBOT makes WhatsApp groups easy to manage',
       'Practice makes perfect every single day',
     ])}"`));
-  def('Fun & Games', 'wouldyoupick', 'Pick between two random choices', 'wouldyoupick', ctx => {
+  def('Fun', 'wouldyoupick', 'Pick between two random choices', 'wouldyoupick', ctx => {
     const pairs = [['Tea', 'Coffee'], ['Beach', 'Mountains'], ['Day', 'Night'], ['Rice', 'Ugali'], ['Football', 'Basketball'], ['City', 'Village']];
     const [a, b] = pick(pairs);
     return reply(ctx, `🤔 Would you pick:\n1. ${a}\n2. ${b}`);
   });
-  def('Fun & Games', 'thisorthat', 'This or that game', 'thisorthat', ctx => {
+  def('Fun', 'thisorthat', 'This or that game', 'thisorthat', ctx => {
     const pairs = [['🍕 Pizza', '🍔 Burger'], ['🎬 Movie', '🎵 Music'], ['☀️ Summer', '❄️ Winter'], ['📱 Phone', '💻 Laptop']];
     const [a, b] = pick(pairs);
     return reply(ctx, `${a}  OR  ${b} ?`);
   });
-  def('Fun & Games', 'randomfact2', 'Random science fact', 'randomfact2', ctx =>
+  def('Fun', 'randomfact2', 'Random science fact', 'randomfact2', ctx =>
     reply(ctx, `🔬 ${pick([
       'Honey never spoils — 3000-year-old honey is still edible.',
       'Octopuses have three hearts.',
@@ -980,22 +980,22 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
       'Hot water can freeze faster than cold water (Mpemba effect).',
       'There are more possible chess games than atoms in the observable universe.',
     ])}`));
-  def('Fun & Games', 'dadjoke', 'Random dad joke', 'dadjoke', ctx =>
+  def('Fun', 'dadjoke', 'Random dad joke', 'dadjoke', ctx =>
     api(ctx, 'dad joke', async () => {
       const d = await fetchJson('https://icanhazdadjoke.com/', { headers: { Accept: 'application/json' } });
       return reply(ctx, `😂 ${d.joke}`);
     }));
-  def('Fun & Games', 'advice2', 'Random life advice', 'advice2', ctx =>
+  def('Fun', 'advice2', 'Random life advice', 'advice2', ctx =>
     api(ctx, 'advice', async () => {
       const d = await fetchJson('https://api.adviceslip.com/advice');
       return reply(ctx, `💡 ${d.slip.advice}`);
     }));
-  def('Fun & Games', 'catfact', 'Random cat fact', 'catfact', ctx =>
+  def('Fun', 'catfact', 'Random cat fact', 'catfact', ctx =>
     api(ctx, 'cat fact', async () => {
       const d = await fetchJson('https://catfact.ninja/fact');
       return reply(ctx, `🐱 ${d.fact}`);
     }));
-  def('Fun & Games', 'dogfact', 'Random dog fact', 'dogfact', ctx =>
+  def('Fun', 'dogfact', 'Random dog fact', 'dogfact', ctx =>
     api(ctx, 'dog fact', async () => {
       const d = await fetchJson('https://dogapi.dog/api/v2/facts');
       return reply(ctx, `🐶 ${d.data[0].attributes.body}`);
@@ -1346,7 +1346,7 @@ ${lines.map((l, i) => `<text x="256" y="${startY + i * 104}" font-family="sans-s
     ['personalitytest', 'Quick personality type', ['The Leader — bold and decisive', 'The Helper — kind and loyal', 'The Thinker — curious and calm', 'The Creator — imaginative and free', 'The Explorer — brave and restless']],
   ];
   for (const [name, desc, items] of FUN_GENS) {
-    def('Fun & Games', name, desc, name === 'birthstone' || name === 'chinesezodiac' || name === 'dreammeaning' ? `${name} <value>` : name, ctx => {
+    def('Fun', name, desc, name === 'birthstone' || name === 'chinesezodiac' || name === 'dreammeaning' ? `${name} <value>` : name, ctx => {
       if (name === 'luckynumber') return reply(ctx, `🍀 Your lucky number today: ${randInt(1, 99)}`);
       if (name === 'birthstone') {
         const stones = ['Garnet', 'Amethyst', 'Aquamarine', 'Diamond', 'Emerald', 'Pearl', 'Ruby', 'Peridot', 'Sapphire', 'Opal', 'Topaz', 'Turquoise'];
@@ -1500,7 +1500,7 @@ ${lines.map((l, i) => `<text x="256" y="${startY + 80 + i * 88}" font-family="sa
     if (!url || !hostOf(url).includes('audiomack.com')) return usage(ctx, 'audiomackdl <Audiomack link>');
     return sendDownload(ctx, url, { audioOnly: true });
   });
-  def('Fun & Games', 'charades', 'Charades prompt generator', 'charades', ctx =>
+  def('Games', 'charades', 'Charades prompt generator', 'charades', ctx =>
     reply(ctx, `🎭 Act this out (no talking): *${pick(['brushing teeth', 'riding a bicycle', 'fishing', 'playing football', 'cooking ugali', 'dancing', 'swimming', 'driving a bus'])}*`));
   def('Group', 'groupage', 'Age of this group in days', 'groupage', async ctx => {
     if (!String(ctx.jid).endsWith('@g.us')) return fail(ctx, 'This command works in a group only.');

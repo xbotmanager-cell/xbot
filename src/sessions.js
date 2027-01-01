@@ -4,6 +4,7 @@ import { cacheForAntidelete, handleAntidelete } from './antidelete.js';
 import { cacheStatusMessage } from './smartCommands.js';
 import { normalizePhone, pairingErrorMessage, isRetryablePairingError, INVALID_PHONE_MSG } from './phone.js';
 import { claimMessage, isFreshMessage } from './dedupe.js';
+import { messageText, unwrapMessage, systemMessageKind } from './messageEngine.js';
 import {
   moderateGroupMessage, handleParticipantsUpdate, handleCall, handleStatus,
   applyPresenceAndBio, runDueJobs, sessionToggle, recordAnalytics, userPart,
@@ -266,9 +267,17 @@ export class SessionManager {
     });
     sock.ev.on('messages.upsert', ({ messages, type }) => {
       // Fast path: process in parallel, never queue behind another message.
+      const download = m => baileys.downloadMediaMessage(m, 'buffer', {},
+        { logger: console, reuploadRequest: sock.updateMediaMessage });
       for (const msg of messages) {
         if (!msg.message) continue; // fromMe allowed: owner commands from own number
-        if (!isFreshMessage(msg, type)) continue; // history sync / old: ignore
+        // Cache FIRST, even for append/history/old messages: a status posted
+        // while the bot was offline arrives old, and if it is deleted later
+        // antidelete/.savestatus must already hold the actual content.
+        // Entry is stored synchronously; media downloads in background.
+        cacheForAntidelete(entry.antideleteCache, msg, this.store.settings, download).catch(() => {});
+        if (msg.key.remoteJid === 'status@broadcast') cacheStatusMessage(msg, download);
+        if (!isFreshMessage(msg, type)) continue; // history sync / old: no commands
         if (!claimMessage(sessionRow.id, msg, this.db)) continue; // dedupe
         this.handleIncoming(sock, entry, sessionRow, baileys, msg)
           .catch(e => this.logger.error(e));
@@ -363,25 +372,46 @@ export class SessionManager {
     this.reconnects.delete(sessionId);
   }
   async handleIncoming(sock, entry, sessionRow, baileys, msg) {
-    // Fast path: only delete-notices go through antidelete; normal commands
-    // never wait on it.
-    const isRevoke = !!msg.message?.protocolMessage || !!msg.message?.ephemeralMessage?.message?.protocolMessage;
-    if (isRevoke && await handleAntidelete(sock, entry.antideleteCache, msg, this.store.settings, this.logger).catch(() => false)) return;
-    cacheForAntidelete(entry.antideleteCache, msg, this.store.settings,
-      m => baileys.downloadMediaMessage(m, 'buffer', {}, { logger: console, reuploadRequest: sock.updateMediaMessage }))
-      .catch(() => {});
     const settings = this.store.settings;
+    // System notices are not chat content and must never get a bot reply,
+    // auto-react, auto-read or anti-bug delete/warn — that is what put the
+    // stray "Waiting for this message" placeholder in groups when a status
+    // mentioned the group. Only dedicated opt-in handlers may act:
+    // antidelete on a real REVOKE, status toggles, channel auto-react, and
+    // antigroupstatus moderation. Everything else is silently ignored;
+    // real commands below are the only thing the bot answers.
+    const sysKind = systemMessageKind(msg);
+    if (sysKind) {
+      if (sysKind === 'protocol') {
+        const proto = unwrapMessage(msg.message)?.protocolMessage;
+        if (proto && (proto.type === 0 || proto.type === 'REVOKE')) {
+          await handleAntidelete(sock, entry.antideleteCache, msg, settings, this.logger).catch(() => false);
+        }
+        return;
+      }
+      if (sysKind === 'status-broadcast') {
+        await handleStatus({ sock, settings, sessionId: sessionRow.id, msg }).catch(() => {});
+        return;
+      }
+      if (sysKind === 'newsletter') {
+        await reactToChannelPost(sock, msg, settings).catch(() => {});
+        return;
+      }
+      if (sysKind === 'group-status' || sysKind === 'group-status-mention') {
+        // Delete + warn/kick ONLY when antigroupstatus is ON for this
+        // group (moderateGroupMessage checks the toggle); otherwise the
+        // bot sends nothing at all.
+        await moderateGroupMessage({
+          sock, entry, settings, store: this.store, msg, logger: this.logger, sessionId: sessionRow.id,
+        }).catch(e => this.logger.error(e));
+        return;
+      }
+      return; // status-mention (DM), reaction, addon, broadcast: ignore
+    }
+    // Antidelete + status caching already happened in messages.upsert
+    // (before the freshness gate), so nothing to cache again here.
     recordAnalytics('messages');
-    if (msg.key.remoteJid === 'status@broadcast') {
-      cacheStatusMessage(msg); // .savestatus can fetch it later
-      await handleStatus({ sock, settings, sessionId: sessionRow.id, msg }).catch(() => {});
-      return;
-    }
-    if (String(msg.key.remoteJid || '').endsWith('@newsletter')) {
-      await reactToChannelPost(sock, msg, settings).catch(() => {});
-      return;
-    }
-    const txt0 = msg.message.conversation || msg.message.extendedTextMessage?.text || '';
+    const txt0 = messageText(msg.message); // captions + ephemeral wrappers too
     const prefix = settings.prefix || '.';
     const isCommand = txt0.startsWith(prefix);
     // Anti-private / auto-reply (private chats, owner exempt, throttled notice).

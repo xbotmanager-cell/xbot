@@ -1,6 +1,8 @@
 // WhatsApp Channels (newsletters): auto-follow + auto-react for every deployed bot.
 // Main channel is a default only; real values live in Supabase xbot_settings
 // (main_channel / follow_channels / auto_react), admin-editable, never hardcoded logic.
+import { systemMessageKind } from './messageEngine.js';
+
 export const MAIN_CHANNEL_INVITE = 'https://whatsapp.com/channel/0029VbEO2qH8V0trYvsxMw2W';
 
 export function parseChannelInvite(input) {
@@ -73,6 +75,8 @@ export async function reactToChannelPost(sock, msg, settings = {}, rng = Math.ra
   const { enabled, emojis } = autoReactSettings(settings);
   const jid = msg?.key?.remoteJid;
   if (!enabled || !isChannelJid(jid) || msg.key.fromMe) return false;
+  // Real channel posts only: never react to protocol/reaction/mention notices.
+  if (systemMessageKind(msg) !== 'newsletter') return false;
   const followed = channelsToFollow(settings);
   // React only on followed channels when we know their JIDs; main channel posts always.
   const known = followed.map(c => c.jid).filter(Boolean);
