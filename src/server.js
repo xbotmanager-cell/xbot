@@ -186,6 +186,7 @@ export function createServer({ cfg, store, sessions }) {
           reward_days: store.settings.referral_reward_days });
       }
       // Static website — every place its own page/route
+      if (p === '/xbot.webp') { const b64 = path.join(pub, '..', 'assets', 'xbot.webp.b64'); if (fs.existsSync(b64)) { res.writeHead(200, { 'Content-Type': 'image/webp' }); return res.end(Buffer.from(fs.readFileSync(b64, 'utf8'), 'base64')); } }
       const PAGES = ['/', '/pair', '/bots', '/bundles', '/referral', '/admin', '/receipt', '/account'];
       const file = PAGES.includes(p) ? 'index.html' : p.slice(1);
       const full = path.join(pub, file);

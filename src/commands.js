@@ -247,7 +247,7 @@ export function mainMenu(ctx) {
 let menuImageCache;
 function menuImage() {
   if (menuImageCache === undefined) {
-    try { menuImageCache = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'xbot.webp')); }
+    try { const a = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'assets'); menuImageCache = fs.existsSync(path.join(a, 'xbot.webp.b64')) ? Buffer.from(fs.readFileSync(path.join(a, 'xbot.webp.b64'), 'utf8'), 'base64') : fs.readFileSync(path.join(a, 'xbot.webp')); }
     catch { menuImageCache = null; }
   }
   return menuImageCache;
