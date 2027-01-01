@@ -1,6 +1,6 @@
 # XBOT Platform
 
-WhatsApp bot platform: multi-session Baileys bot (360 commands) + pairing website
+WhatsApp bot platform: multi-session Baileys bot (369 commands) + pairing website
 (xbot.lupinverse.site) in Swahili, monochrome xmonitor style.
 
 ## How it works
@@ -45,6 +45,13 @@ WhatsApp bot platform: multi-session Baileys bot (360 commands) + pairing websit
   node_modules; yt-dlp standalone binary is fetched once from GitHub
   releases on first download (no Python needed, works on Render).
   Public links only, 50 MB cap (`max_download_mb` setting), clear errors.
+- Live games (super 3D modern, playable inside WhatsApp webview):
+  `.games` list menu; `.ttt` `.chess` `.connect4` `.2048` `.snake`
+  `.memory` `.mines` `.slots` `.roulette` `.blackjack` send an
+  Open game button (cta_url webview) to `/games/<game>` hosted by the
+  bot server (hub `/games`). `.ttt` also plays with number buttons
+  directly in chat. Base URL from `games_base_url` setting or
+  `site_domain` (default xbot.lupinverse.site).
 - Admin panel on website: users, sessions, payments, bundles, trial, referral, settings, channels.
 - Bot replies English, website Swahili. Nothing hardcoded: defaults in
   `src/config.js`, real settings in Supabase `xbot_settings`.

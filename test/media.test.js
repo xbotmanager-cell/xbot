@@ -68,7 +68,7 @@ test('media/downloader commands exist (vv, tt, ig, yts, play, effects…)', () =
     'download', 'spotify', 'screenshot', 'bass', 'nightcore', 'squirrel', 'hd', 'todocument']) {
     assert.ok(names.includes(name), `missing .${name}`);
   }
-  assert.equal(countCommands(), 360);
+  assert.equal(countCommands(), 369);
   assert.equal(COMMANDS.filter(c => c.category === 'Media').length, 47);
 });
 

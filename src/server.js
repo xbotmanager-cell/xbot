@@ -188,7 +188,9 @@ export function createServer({ cfg, store, sessions }) {
       // Static website — every place its own page/route
       if (p === '/xbot.webp') { const b64 = path.join(pub, '..', 'assets', 'xbot.webp.b64'); if (fs.existsSync(b64)) { res.writeHead(200, { 'Content-Type': 'image/webp' }); return res.end(Buffer.from(fs.readFileSync(b64, 'utf8'), 'base64')); } }
       const PAGES = ['/', '/pair', '/bots', '/bundles', '/referral', '/admin', '/receipt', '/account'];
-      const file = PAGES.includes(p) ? 'index.html' : p.slice(1);
+      // Live games: hub + one page per game, assets under /games/
+      const isGamePage = p === '/games' || /^\/games\/(ttt|chess|connect4|2048|snake|memory|mines|slots|roulette|blackjack)$/.test(p);
+      const file = isGamePage ? 'games/index.html' : PAGES.includes(p) ? 'index.html' : p.slice(1);
       const full = path.join(pub, file);
       if (full.startsWith(pub) && fs.existsSync(full) && fs.statSync(full).isFile()) {
         res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' });

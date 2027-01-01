@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { withForwardedFromChannel } from './channels.js';
+import { GAMES, gameUrl, gamesHubUrl, tttWinner, tttBotMove, tttDraw } from './games.js';
 import {
   unwrapMessage, findMedia, safeHttpUrl, hostOf, searchYouTube, downloadWithYtDlp,
   convertMedia, sniffExt, VOICE_EFFECTS, screenshotWebsite, fmtDuration,
@@ -1112,6 +1113,21 @@ const MOTIVATION = [
   'Hard days build strong people. This is training, not punishment.',
 ];
 const gameKey = ctx => `${ctx.jid}:${ctx.sender}`;
+// Live games: Open game button (cta_url, opens in WhatsApp webview where
+// supported) + copy link. Falls back to plain text with the link.
+async function sendGameLink(ctx, game) {
+  const url = gameUrl(ctx.settings || {}, game.slug);
+  const body = `${game.icon} *${game.name}* — live game\n${game.tag}\n▶️ Tap Open game to play inside WhatsApp`;
+  if (!buttonsEnabled(ctx)) return reply(ctx, `${body}\n${url}`, { noButtons: true });
+  const content = { interactive: { body, footer: `${botName(ctx)} Games`,
+    nativeFlow: { buttons: [
+      { type: 'cta_url', text: `🎮 Open ${game.name}`, url, webview: true },
+      { type: 'cta_copy', text: '📋 Copy link', code: url },
+    ] } } };
+  try { return await sendRaw(ctx, content); }
+  catch { return reply(ctx, `${body}\n${url}`, { noButtons: true }); }
+}
+const liveGame = slug => ctx => sendGameLink(ctx, GAMES.find(g => g.slug === slug));
 def('Fun & Games', 'dice', 'Roll a dice (or many: dice 3)', 'dice [count]', ctx => {
   const n = clamp(parseInt(ctx.args[0], 10) || 1, 1, 10);
   const rolls = Array.from({ length: n }, () => randInt(1, 6));
@@ -1195,11 +1211,12 @@ def('Fun & Games', 'randomnumber', 'Random number in a range', 'randomnumber [mi
   if (min > max) [min, max] = [max, min];
   return reply(ctx, `🔢 ${randInt(Math.ceil(min), Math.floor(max))}`);
 }, ['random']);
-def('Fun & Games', 'slots', 'Play the slot machine', 'slots', ctx => {
+def('Fun & Games', 'slots', 'Live slots game + quick spin in chat', 'slots', async ctx => {
   const icons = ['🍒', '🍋', '🍇', '⭐', '💎', '7️⃣'];
   const roll = [pick(icons), pick(icons), pick(icons)];
   const win = roll[0] === roll[1] && roll[1] === roll[2] ? '🎉 JACKPOT!' : new Set(roll).size === 2 ? '✨ Two of a kind!' : 'No win. Try again!';
-  return reply(ctx, `🎰 ${roll.join(' | ')}\n${win}`);
+  await reply(ctx, `🎰 ${roll.join(' | ')}\n${win}`);
+  return sendGameLink(ctx, GAMES.find(g => g.slug === 'slots'));
 });
 def('Fun & Games', 'guess', 'Guess the number game (1-100)', 'guess [number]', ctx => {
   const key = `${gameKey(ctx)}:guess`;
@@ -1232,33 +1249,60 @@ def('Fun & Games', 'hangman', 'Hangman word game', 'hangman [letter]', ctx => {
   if (game.wrong >= 6) { state.games.delete(key); return reply(ctx, `💀 Game over. The word was ${game.word}.`); }
   return reply(ctx, `${shown}\nWrong guesses: ${game.wrong}/6`);
 });
-def('Fun & Games', 'tictactoe', 'Tic-tac-toe vs the bot (positions 1-9)', 'tictactoe [1-9]', ctx => {
+def('Fun & Games', 'tictactoe', 'Live Tic Tac Toe + play with buttons in chat', 'ttt [1-9]', async ctx => {
   const key = `${gameKey(ctx)}:ttt`;
   let board = state.games.get(key);
-  const draw = b => [0, 3, 6].map(i => b.slice(i, i + 3).map(c => c || '·').join(' | ')).join('\n');
-  const winner = b => {
-    for (const [a, c, d] of [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]]) {
-      if (b[a] && b[a] === b[c] && b[a] === b[d]) return b[a];
-    }
-    return b.every(Boolean) ? 'draw' : null;
-  };
   const pos = parseInt(ctx.args[0], 10) - 1;
-  if (!board || !(pos >= 0 && pos <= 8)) {
-    board = Array(9).fill('');
-    state.games.set(key, board);
-    return reply(ctx, `❌⭕ Tic-tac-toe! You are X.\n${draw(board)}\nPlay: ${prefixOf(ctx)}tictactoe <1-9>`);
+  const fresh = !board || !(pos >= 0 && pos <= 8);
+  if (fresh) { board = Array(9).fill(''); state.games.set(key, board); }
+  let note = 'Your turn — you are ❌ Tap a number 👇';
+  if (!fresh) {
+    if (board[pos]) note = 'That spot is taken — tap a free number 👇';
+    else {
+      board[pos] = 'X';
+      let w = tttWinner(board);
+      if (!w) { board[tttBotMove(board)] = 'O'; w = tttWinner(board); }
+      if (w) { state.games.delete(key);
+        note = w === 'X' ? '🎉 You win!' : w === 'O' ? '🤖 Bot wins!' : '🤝 Draw!'; }
+    }
   }
-  if (board[pos]) return reply(ctx, `That spot is taken.\n${draw(board)}`);
-  board[pos] = 'X';
-  let w = winner(board);
-  if (!w) {
-    const free = board.map((c, i) => (c ? null : i)).filter(i => i !== null);
-    board[pick(free)] = 'O';
-    w = winner(board);
+  const body = `❌⭕ *Tic Tac Toe*\n\n${tttDraw(board)}\n\n${note}`;
+  const free = board.map((c, i) => (c ? null : i)).filter(i => i !== null);
+  const finished = !free.length || /win|Draw/.test(note);
+  if (buttonsEnabled(ctx) && !finished) {
+    const buttons = free.map(i => quickButton(`ttt ${i + 1}`, `${i + 1}`));
+    try {
+      await sendRaw(ctx, { interactive: { body, footer: `${botName(ctx)} Games`, nativeFlow: { buttons } } });
+    } catch { await reply(ctx, `${body}\nPlay: ${prefixOf(ctx)}ttt <1-9>`, { noButtons: true }); }
+  } else {
+    await reply(ctx, finished ? body : `${body}\nPlay: ${prefixOf(ctx)}ttt <1-9>`,
+      finished ? {} : { noButtons: true });
   }
-  if (w) state.games.delete(key);
-  return reply(ctx, `${draw(board)}${w === 'X' ? '\n🎉 You win!' : w === 'O' ? '\n🤖 Bot wins!' : w === 'draw' ? '\n🤝 Draw!' : ''}`);
+  if (fresh || finished) await sendGameLink(ctx, GAMES.find(g => g.slug === 'ttt'));
 }, ['ttt']);
+// Live games hub + one command per game (Open game webview button).
+def('Fun & Games', 'games', 'Live games menu — play inside WhatsApp', 'games', async ctx => {
+  const p = prefixOf(ctx);
+  const body = treeBox('🎮 LIVE GAMES', [
+    ...GAMES.map(g => `𖣘 ➤ ${g.icon} *${g.name}* — ${p}${g.command}`),
+    '', treeRow('PLAY', 'Tap a game below 👇'),
+  ]);
+  if (!buttonsEnabled(ctx)) return reply(ctx, `${body}\n${gamesHubUrl(ctx.settings || {})}`, { noButtons: true });
+  const content = { list: { title: `${botName(ctx)} Games`, body,
+    footer: setting(ctx, 'siteDomain', 'xbot.lupinverse.site'), buttonText: '🎮 Open games',
+    sections: [{ title: 'Live games', rows: GAMES.map(g => ({
+      id: buttonIdForCommand(g.command), title: `${g.icon} ${g.name}`, description: g.tag })) }] } };
+  try { return await sendRaw(ctx, content); }
+  catch { return reply(ctx, `${body}\n${gamesHubUrl(ctx.settings || {})}`, { noButtons: true }); }
+}, ['livegames', 'playgames']);
+def('Fun & Games', 'chess', 'Live Chess vs the bot', 'chess', liveGame('chess'));
+def('Fun & Games', 'connect4', 'Live Connect Four vs the bot', 'connect4', liveGame('connect4'), ['c4', 'connectfour']);
+def('Fun & Games', '2048', 'Live 2048 tile game', '2048', liveGame('2048'));
+def('Fun & Games', 'snake', 'Live Snake game', 'snake', liveGame('snake'));
+def('Fun & Games', 'memory', 'Live Memory pairs game', 'memory', liveGame('memory'), ['memorygame']);
+def('Fun & Games', 'mines', 'Live Mines game', 'mines', liveGame('mines'), ['minesweeper']);
+def('Fun & Games', 'roulette', 'Live Roulette game', 'roulette', liveGame('roulette'));
+def('Fun & Games', 'blackjack', 'Live Blackjack vs dealer', 'blackjack', liveGame('blackjack'), ['bj']);
 def('Fun & Games', 'wouldyourather', 'Would-you-rather question', 'wouldyourather', ctx => reply(ctx, `🤔 ${pick(WYR)}`), ['wyr']);
 def('Fun & Games', 'neverhaveiever', 'Never-have-I-ever prompt', 'neverhaveiever', ctx => reply(ctx, `🙊 ${pick(NHIE)}`), ['nhie']);
 def('Fun & Games', 'compliment', 'Get a compliment', 'compliment', ctx => reply(ctx, `💐 ${pick(COMPLIMENTS)}`));
