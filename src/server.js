@@ -1,236 +1,825 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { id } from './store.js';
 import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
 import { normalizePhone, INVALID_PHONE_MSG } from './phone.js';
+import { countCommands } from './commands.js';
+import { GAMES } from './games.js';
 
-const pub = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.webp': 'image/webp', '.png': 'image/png' };
+const rootDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+const distDir = path.join(rootDir, 'dist');
+const assetsDir = path.join(rootDir, 'assets');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.webp': 'image/webp',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+};
+
+const safeEqual = (a, b) => {
+  const ab = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ab.length !== bb.length || ab.length === 0) return false;
+  return crypto.timingSafeEqual(ab, bb);
+};
+
+const hashPasscode = (passcode) => {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(passcode), salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+};
+
+const verifyPasscodeHash = (passcode, storedHash) => {
+  if (!storedHash || !String(storedHash).startsWith('scrypt:')) return false;
+  const [, salt, hex] = String(storedHash).split(':');
+  if (!salt || !hex) return false;
+  const derived = crypto.scryptSync(String(passcode), salt, 64);
+  const expected = Buffer.from(hex, 'hex');
+  if (derived.length !== expected.length) return false;
+  return crypto.timingSafeEqual(derived, expected);
+};
+
+const isBundleEnabled = b => b && b.active !== false;
+
+const buildReceipt = (payment, bundle, account) => ({
+  id: payment.id,
+  receipt_no: `XBT-${String(payment.id).replace(/^pay_/, '').slice(0, 8).toUpperCase()}`,
+  bundle_id: payment.bundle_id,
+  bundle: bundle?.label || bundle?.name || payment.bundle_id,
+  days: Number(bundle?.days || 0),
+  amount_tzs: Number(payment.amount_tzs ?? bundle?.price_tzs ?? bundle?.price ?? 0),
+  phone: payment.phone,
+  paid_number: account?.paid_number || payment.phone,
+  paid_until: account?.paid_until || null,
+  extra_numbers: account?.extra_numbers ?? Number(bundle?.extra_numbers || 0),
+  provider_ref: payment.provider_ref || null,
+  status: payment.status,
+  date: payment.created_at || new Date().toISOString(),
+});
 
 export function createServer({ cfg, store, sessions }) {
   const pay = new HarakaPay(cfg.harakaKey);
-  const json = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
-  const body = req => new Promise(r => { let d = ''; req.on('data', c => d += c); req.on('end', () => r(d ? JSON.parse(d) : {})); });
-  const publicAccount = a => a && ({ id: a.id, referral_code: a.referral_code, trial_ends_at: a.trial_ends_at,
-    paid_until: a.paid_until, extra_numbers: a.extra_numbers, paid_number: a.paid_number || null,
-    phone: a.paid_number || null, active: store.isActive(a), allowed_numbers: store.allowedNumbers(a) });
+  const adminTokens = new Map(); // token -> { expiresAt }
+  const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+
+  const issueAdminToken = () => {
+    const token = crypto.randomBytes(32).toString('hex');
+    adminTokens.set(token, { expiresAt: Date.now() + TOKEN_TTL_MS });
+    return token;
+  };
+
+  const checkAdminConfigured = () => Boolean(cfg.adminKey || store.settings.admin_key_hash);
+
+  const verifyAdminPasscode = (passcode) => {
+    const value = String(passcode || '');
+    if (!value) return false;
+    if (cfg.adminKey) return safeEqual(value, cfg.adminKey);
+    return verifyPasscodeHash(value, store.settings.admin_key_hash);
+  };
+
+  const isAuthorizedAdmin = (req) => {
+    const keyHeader = req.headers['x-admin-key'];
+    if (keyHeader && verifyAdminPasscode(keyHeader)) return true;
+    const auth = String(req.headers.authorization || '');
+    if (auth.startsWith('Bearer ')) {
+      const token = auth.slice(7).trim();
+      const entry = adminTokens.get(token);
+      if (entry && entry.expiresAt > Date.now()) return true;
+      if (entry) adminTokens.delete(token);
+      if (verifyAdminPasscode(token)) return true;
+    }
+    return false;
+  };
+
+  const json = (res, code, obj) => {
+    res.writeHead(code, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
+    });
+    res.end(JSON.stringify(obj));
+  };
+
+  const readBody = req => new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', chunk => {
+      data += chunk;
+      if (data.length > 1024 * 1024) {
+        reject(Object.assign(new Error('Ombi ni kubwa mno'), { status: 413 }));
+        req.destroy();
+      }
+    });
+    req.on('end', () => {
+      if (!data) return resolve({});
+      try {
+        const parsed = JSON.parse(data);
+        resolve(parsed && typeof parsed === 'object' ? parsed : {});
+      } catch {
+        reject(Object.assign(new Error('JSON si sahihi'), { status: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+
+  const publicAccount = a => a && ({
+    id: a.id,
+    referral_code: a.referral_code,
+    trial_ends_at: a.trial_ends_at || null,
+    trial_started: Boolean(a.trial_ends_at),
+    trial_state: store.trialState(a),
+    paid_until: a.paid_until || null,
+    extra_numbers: a.extra_numbers || 0,
+    paid_number: a.paid_number || null,
+    phone: a.paid_number || null,
+    created_at: a.created_at || null,
+    active: store.isActive(a),
+    allowed_numbers: store.allowedNumbers(a),
+  });
 
   async function confirmPayment(payment) {
     if (payment.status === 'paid') return payment;
+    if (!cfg.harakaKey) return payment;
     const st = await pay.status(payment.id).catch(() => ({ paid: false }));
     if (!st.paid) return payment;
     const bundle = store.settings.bundles.find(b => b.id === payment.bundle_id);
     const account = await store.accountById(payment.account_id);
+    const providerRef = st.raw?.reference || st.raw?.transaction_id || st.raw?.provider_ref || payment.provider_ref || null;
     if (bundle && account) await store.applyPayment(account, bundle, payment.phone);
-    await store.db.update('xbot_payments', `?id=eq.${payment.id}`, { status: 'paid' });
-    return { ...payment, status: 'paid' };
+    await store.db.update('xbot_payments', `?id=eq.${encodeURIComponent(payment.id)}`, {
+      status: 'paid',
+      ...(providerRef ? { provider_ref: String(providerRef) } : {}),
+    });
+    return { ...payment, status: 'paid', provider_ref: providerRef };
   }
 
   return http.createServer(async (req, res) => {
     try {
-      const url = new URL(req.url, 'http://x');
+      const url = new URL(req.url, 'http://localhost');
       const p = url.pathname;
-      if (p === '/api/health') return json(res, 200, { ok: true, bot: 'XBOT' });
-      if (p === '/api/bundles') return json(res, 200, { bundles: store.settings.bundles, trial_days: store.settings.trial_days, referral_reward_days: store.settings.referral_reward_days });
+
+      // ---------- Public Platform Metadata ----------
+      if (p === '/api/health') return json(res, 200, { ok: true, bot: store.settings.bot_name || 'XBOT' });
+
+      if (p === '/api/meta') {
+        const s = store.publicSettings();
+        return json(res, 200, {
+          bot_name: s.bot_name || 'XBOT',
+          owner_name: s.owner_name || 'MICKNELLA',
+          version: s.version || '1.0.0',
+          site_domain: s.site_domain || 'xbot.lupinverse.site',
+          logo_url: s.logo_url || '',
+          theme_accent: s.theme_accent || 'cyan',
+          prefix: s.prefix || '.',
+          command_count: countCommands(),
+          trial_days: Number(s.trial_days ?? 3),
+          trial_enabled: s.trial_enabled !== false,
+          trial_activation_mode: s.trial_activation_mode || 'first_connect',
+          trial_expiry_behavior: s.trial_expiry_behavior || 'pause',
+          referral_enabled: s.referral_enabled !== false,
+          referral_reward_days: Number(s.referral_reward_days ?? 7),
+          referral_max_rewards: Number(s.referral_max_rewards ?? 0),
+          referral_require_paid: s.referral_require_paid !== false,
+          referral_note: s.referral_note || '',
+          free_numbers: Number(s.free_numbers ?? 1),
+          maintenance_mode: Boolean(s.maintenance_mode),
+          maintenance_message: s.maintenance_message || 'Mfumo upo kwenye matengenezo mafupi. Tafadhali jaribu tena baadaye.',
+          notifications_enabled: s.notifications_enabled !== false,
+          feature_games: s.feature_games !== false,
+          feature_referrals: s.feature_referrals !== false,
+          feature_qr: s.feature_qr !== false,
+          feature_pairing_code: s.feature_pairing_code !== false,
+          main_channel: s.main_channel || null,
+          auto_react: s.auto_react || { enabled: true, emoji: '❤️' },
+          payment_configured: Boolean(cfg.harakaKey),
+          ai_configured: Boolean(cfg.groqApiKey),
+          games: GAMES,
+        });
+      }
+
+      if (p === '/api/bundles') {
+        const bundles = (store.settings.bundles || []).filter(isBundleEnabled);
+        return json(res, 200, {
+          bundles,
+          trial_days: Number(store.settings.trial_days ?? 3),
+          referral_reward_days: Number(store.settings.referral_reward_days ?? 7),
+          free_numbers: Number(store.settings.free_numbers ?? 1),
+        });
+      }
+
+      // ---------- Automatic Anonymous Account ----------
       if (p === '/api/account/auto' && req.method === 'POST') {
-        const b0 = await body(req); const fingerprint=b0.fingerprint; const ref=b0.ref||b0.referralCode;
-        const r = await store.autoAccount(fingerprint, ref);
+        const b0 = await readBody(req);
+        const fingerprint = b0.fingerprint ? String(b0.fingerprint).slice(0, 128) : null;
+        const ref = b0.ref || b0.referralCode || null;
+        const existingId = b0.accountId || b0.account_id || null;
+        const r = await store.autoAccount(fingerprint, ref, existingId);
         return json(res, 200, { account: publicAccount(r.account), recovery_code: r.recovery, created: r.created });
       }
+
       if (p === '/api/account/recover' && req.method === 'POST') {
-        const b1 = await body(req); const code=b1.code||b1.recoveryCode||b1.phone;
+        const b1 = await readBody(req);
+        const code = b1.code || b1.recoveryCode || b1.phone;
         const a = await store.recover(code || '');
-        return a ? json(res, 200, { account: publicAccount(a) }) : json(res, 404, { error: 'Account haikupatikana' });
+        return a
+          ? json(res, 200, { account: publicAccount(a) })
+          : json(res, 404, { error: 'Akaunti haikupatikana. Angalia code au namba uliyoweka.' });
       }
+
+      // ---------- Notifications, Activity & Preferences ----------
+      if (p === '/api/notifications' && req.method === 'GET') {
+        const accountId = url.searchParams.get('account_id') || url.searchParams.get('accountId') || '';
+        const a = await store.accountById(accountId);
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        const list = await store.notificationsOf(a.id);
+        const unread = list.filter(n => !n.read).length;
+        return json(res, 200, { notifications: list, unread });
+      }
+
+      if (p === '/api/notifications/read' && req.method === 'POST') {
+        const b = await readBody(req);
+        const accountId = b.account_id || b.accountId || '';
+        const a = await store.accountById(accountId);
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        const next = await store.markNotificationsRead(a.id, b.all ? null : b.id || null);
+        return json(res, 200, { notifications: next, unread: next.filter(n => !n.read).length });
+      }
+
+      if (p === '/api/activity' && req.method === 'GET') {
+        const accountId = url.searchParams.get('account_id') || url.searchParams.get('accountId') || '';
+        const sid = url.searchParams.get('session_id') || url.searchParams.get('sessionId') || null;
+        const a = await store.accountById(accountId);
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        const events = await store.botEventsOf(a.id, sid);
+        return json(res, 200, { events });
+      }
+
+      if (p === '/api/preferences' && req.method === 'GET') {
+        const accountId = url.searchParams.get('account_id') || url.searchParams.get('accountId') || '';
+        const a = await store.accountById(accountId);
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        const preferences = await store.preferencesOf(a.id);
+        return json(res, 200, { preferences });
+      }
+
+      if (p === '/api/preferences' && req.method === 'POST') {
+        const b = await readBody(req);
+        const accountId = b.account_id || b.accountId || '';
+        const a = await store.accountById(accountId);
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        const preferences = await store.setPreferences(a.id, b.preferences || b);
+        return json(res, 200, { preferences });
+      }
+
       if (p === '/api/me') {
-        const a = await store.accountById(url.searchParams.get('account_id') || '');
-        if (!a) return json(res, 404, { error: 'Account haikupatikana' });
-        const list = await store.sessionsOf(a.id);
-        const refs = await store.db.select('xbot_referrals', `?select=*&referrer_id=eq.${a.id}`).catch(() => []);
-        return json(res, 200, { account: publicAccount(a), sessions: list.map(s => ({ ...s, live: sessions.info(s.id) })),
-          referral: { code: a.referral_code, invited: (refs || []).length, rewarded: (refs || []).filter(r => r.rewarded).length } });
+        const a = await store.accountById(url.searchParams.get('account_id') || url.searchParams.get('accountId') || '');
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        const [list, refs, notifications] = await Promise.all([
+          store.sessionsOf(a.id),
+          store.db.select('xbot_referrals', `?select=*&referrer_id=eq.${encodeURIComponent(a.id)}`).catch(() => []),
+          store.notificationsOf(a.id).catch(() => []),
+        ]);
+        const rewarded = (refs || []).filter(r => r.rewarded).length;
+        const rewardDays = Number(store.settings.referral_reward_days ?? 7);
+        return json(res, 200, {
+          account: publicAccount(a),
+          sessions: list.map(s => ({ ...s, live: sessions.info(s.id), status: sessions.info(s.id).status !== 'offline' ? sessions.info(s.id).status : s.status })),
+          referral: { code: a.referral_code, invited: (refs || []).length, rewarded, reward_days: rewardDays, earned_days: rewarded * rewardDays },
+          unread_notifications: (notifications || []).filter(n => !n.read).length,
+        });
       }
+
+      // ---------- Sessions / WhatsApp Pairing ----------
       if ((p === '/api/connect' || p === '/api/sessions') && req.method === 'POST') {
-        const bb = await body(req); const account_id=bb.account_id||bb.accountId;
+        const bb = await readBody(req);
+        const accountId = bb.account_id || bb.accountId;
         const method = bb.method === 'qr' ? 'qr' : 'pairing';
-        // Normalize BEFORE anything else: 0712… must reach WhatsApp as 255712…
         const phone = bb.phone ? normalizePhone(bb.phone) : null;
         if (bb.phone && !phone) return json(res, 400, { error: INVALID_PHONE_MSG, pairing_error: INVALID_PHONE_MSG, status: 'failed' });
         if (method === 'pairing' && !phone) return json(res, 400, { error: INVALID_PHONE_MSG, pairing_error: INVALID_PHONE_MSG, status: 'failed' });
-        const a = await store.accountById(account_id || '');
-        if (!a) return json(res, 404, { error: 'Account haikupatikana' });
-        if (!store.isActive(a)) return json(res, 402, { error: 'Muda umeisha, lipia kuendelea' });
+        const a = await store.accountById(accountId || '');
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        if (!store.isActive(a)) return json(res, 402, { error: 'Muda wa trial au kifurushi umeisha. Lipia kifurushi kuendelea.' });
         const existing = await store.sessionsOf(a.id);
-        // Failed/logged-out attempts must not eat the free slot and block retry.
-        // Connected rows always count; pairing rows only while actually live
-        // (a stale pairing row from before a restart must not block retry).
         const active = existing.filter(x => x.status === 'connected'
           || (['pairing', 'connecting'].includes(x.status)
             && ['pairing', 'connecting', 'connected'].includes(sessions.info(x.id).status)));
         if (active.length >= store.allowedNumbers(a)) {
-          return json(res, 402, { error: 'Namba ya ziada ni premium, lipia bundle kuongeza', premium: true });
+          return json(res, 402, { error: 'Umefikia kikomo cha namba zinazoruhusiwa. Lipia kifurushi kikubwa kuongeza namba.', premium: true });
         }
         for (const stale of existing.filter(x => !active.includes(x))) {
           await sessions.stop(stale.id).catch(() => {});
-          await store.db.remove('xbot_sessions', `?id=eq.${stale.id}`).catch(() => {});
+          await store.db.remove('xbot_sessions', `?id=eq.${encodeURIComponent(stale.id)}`).catch(() => {});
         }
         const row = { id: id('ses_'), account_id: a.id, number: phone, status: 'pairing' };
         await store.db.insert('xbot_sessions', row);
+        await store.addBotEvent(a.id, {
+          sessionId: row.id,
+          type: 'pairing',
+          title: 'Maandalizi ya muunganiko',
+          message: method === 'qr' ? 'QR code imetengenezwa.' : `Pairing code imeombwa kwa ${phone || 'namba'}.`,
+          number: phone,
+        }).catch(() => {});
         const entry = await sessions.start(row, phone, { method });
         const qr = entry.qr ? await QRCode.toDataURL(entry.qr) : null;
-        // Code/QR/error live INSIDE session too — that is where the site reads them.
-        const session = { ...row, status: entry.status, number: entry.number || phone,
-          pairing_code: entry.pairingCode, pairingCode: entry.pairingCode,
-          pairing_error: entry.pairing_error || null, error: entry.pairing_error || null, qr };
+        const session = {
+          ...row,
+          status: entry.status,
+          number: entry.number || phone,
+          pairing_code: entry.pairingCode,
+          pairingCode: entry.pairingCode,
+          pairing_error: entry.pairing_error || null,
+          error: entry.pairing_error || null,
+          qr,
+          qr_seq: entry.qrSeq || 0,
+          qr_updated_at: entry.qrUpdatedAt || null,
+        };
         if (entry.pairing_error && !entry.pairingCode && !qr) {
-          return json(res, 502, { error: entry.pairing_error, pairing_error: entry.pairing_error,
-            status: entry.status, session, pairing_code: null, qr: null });
+          return json(res, 502, {
+            error: entry.pairing_error,
+            pairing_error: entry.pairing_error,
+            status: entry.status,
+            session,
+            pairing_code: null,
+            qr: null,
+            qr_seq: entry.qrSeq || 0,
+            qr_updated_at: entry.qrUpdatedAt || null,
+          });
         }
-        return json(res, 200, { session, status: entry.status,
-          pairing_code: entry.pairingCode, pairingCode: entry.pairingCode,
-          pairing_error: entry.pairing_error || null, qr });
+        return json(res, 200, {
+          session,
+          status: entry.status,
+          pairing_code: entry.pairingCode,
+          pairingCode: entry.pairingCode,
+          pairing_error: entry.pairing_error || null,
+          qr,
+          qr_seq: entry.qrSeq || 0,
+          qr_updated_at: entry.qrUpdatedAt || null,
+        });
       }
+
+      if (p === '/api/sessions' && req.method === 'GET') {
+        const a = await store.accountById(url.searchParams.get('account_id') || url.searchParams.get('accountId') || '');
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        const list = await store.sessionsOf(a.id);
+        return json(res, 200, {
+          sessions: list.map(s => {
+            const live = sessions.info(s.id);
+            return { ...s, live, status: live.status !== 'offline' ? live.status : s.status };
+          }),
+          allowed_numbers: store.allowedNumbers(a),
+          active: store.isActive(a),
+        });
+      }
+
       if (p.startsWith('/api/session/')) {
         const sid = p.split('/')[3];
         const info = sessions.info(sid);
         const qr = info.qr ? await QRCode.toDataURL(info.qr) : null;
         return json(res, 200, { ...info, qr, session: { id: sid, ...info, qr } });
       }
-      if (p === '/api/pay' && req.method === 'POST') {
-        const bp = await body(req); const account_id=bp.account_id||bp.accountId; const bundle_id=bp.bundle_id||bp.bundleId; const phone=bp.phone;
-        const a = await store.accountById(account_id || '');
-        const bundle = store.settings.bundles.find(b => b.id === bundle_id);
-        if (!a || !bundle) return json(res, 400, { error: 'Bundle au account si sahihi' });
-        if (!isTzPhone(phone || '')) return json(res, 400, { error: 'Weka namba ya Tanzania sahihi' });
-        const payment = { id: id('pay_'), account_id: a.id, bundle_id, amount_tzs: bundle.price_tzs, phone: normalizeTz(phone), status: 'pending' };
-        await store.db.insert('xbot_payments', payment);
-        const out = await pay.collect({ phone: payment.phone, amount: bundle.price_tzs, orderId: payment.id });
-        return json(res, 200, { payment, message: 'Angalia simu yako, thibitisha malipo', provider: out });
+
+      if (p.startsWith('/api/sessions/')) {
+        const sid = p.split('/')[3];
+        if (req.method === 'DELETE') {
+          const reqAcc = url.searchParams.get('account_id') || url.searchParams.get('accountId');
+          let sessionRow = null;
+          if (reqAcc && !isAuthorizedAdmin(req)) {
+            const rows = await store.db.select('xbot_sessions', `?select=account_id,number&id=eq.${encodeURIComponent(sid)}`);
+            sessionRow = rows?.[0] || null;
+            if (sessionRow && sessionRow.account_id !== reqAcc) {
+              return json(res, 403, { error: 'Huna ruhusa ya kufuta session hii' });
+            }
+          }
+          await sessions.stop(sid);
+          await store.db.remove('xbot_sessions', `?id=eq.${encodeURIComponent(sid)}`);
+          if (sessionRow?.account_id) {
+            await store.addBotEvent(sessionRow.account_id, {
+              sessionId: sid,
+              type: 'disconnected',
+              title: 'Bot imetenganishwa',
+              message: sessionRow.number ? `Namba ${sessionRow.number} imetenganishwa na mtumiaji.` : 'Bot imetenganishwa.',
+              number: sessionRow.number || null,
+            }).catch(() => {});
+          }
+          return json(res, 200, { ok: true });
+        }
+        const info = sessions.info(sid);
+        const qr = info.qr ? await QRCode.toDataURL(info.qr) : null;
+        return json(res, 200, {
+          session: { id: sid, ...info, qr },
+          ...info,
+          qr,
+          pairing_code: info.pairingCode,
+          pairing_error: info.pairing_error,
+        });
       }
-      if (p.startsWith('/api/pay/')) {
-        const rows = await store.db.select('xbot_payments', `?select=*&id=eq.${p.split('/')[3]}`);
+
+      // ---------- Payments & Receipts (HarakaPay Tanzania) ----------
+      if (p === '/api/payments' && req.method === 'GET') {
+        const accountId = url.searchParams.get('account_id') || url.searchParams.get('accountId') || '';
+        const a = await store.accountById(accountId);
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        const list = await store.paymentsOf(a.id);
+        const enriched = list.map(payment => {
+          const bundle = store.settings.bundles.find(b => b.id === payment.bundle_id) || null;
+          return {
+            ...payment,
+            bundle_label: bundle?.label || bundle?.name || payment.bundle_id,
+            receipt: payment.status === 'paid' ? buildReceipt(payment, bundle, a) : null,
+          };
+        });
+        return json(res, 200, { payments: enriched, paid_number: a.paid_number || null });
+      }
+
+      if (p.startsWith('/api/receipt/') && req.method === 'GET') {
+        const paymentId = p.split('/')[3];
+        const payment = await store.paymentById(paymentId);
+        if (!payment) return json(res, 404, { error: 'Risiti haikupatikana' });
+        const reqAcc = url.searchParams.get('account_id') || url.searchParams.get('accountId');
+        if (!isAuthorizedAdmin(req) && reqAcc && payment.account_id !== reqAcc) {
+          return json(res, 403, { error: 'Huna ruhusa ya kuona risiti hii' });
+        }
+        if (payment.status !== 'paid') return json(res, 409, { error: 'Malipo haya hayajathibitishwa bado' });
+        const bundle = store.settings.bundles.find(b => b.id === payment.bundle_id) || null;
+        const account = await store.accountById(payment.account_id).catch(() => null);
+        return json(res, 200, { receipt: buildReceipt(payment, bundle, account) });
+      }
+
+      if (p === '/api/pay' && req.method === 'POST') {
+        const bp = await readBody(req);
+        const accountId = bp.account_id || bp.accountId;
+        const bundleId = bp.bundle_id || bp.bundleId;
+        const phone = bp.phone;
+        const a = await store.accountById(accountId || '');
+        const bundle = (store.settings.bundles || []).find(b => b.id === bundleId && isBundleEnabled(b));
+        if (!a || !bundle) return json(res, 400, { error: 'Kifurushi au akaunti si sahihi' });
+        if (!isTzPhone(phone || '')) return json(res, 400, { error: 'Weka namba sahihi ya Tanzania (mfano 0712 345 678).' });
+        if (!cfg.harakaKey) return json(res, 503, { error: 'Huduma ya malipo haijawekwa kwa sasa.' });
+        const amount = Number(bundle.price_tzs ?? bundle.price ?? 0);
+        const payment = {
+          id: id('pay_'),
+          account_id: a.id,
+          bundle_id: bundleId,
+          amount_tzs: amount,
+          phone: normalizeTz(phone),
+          status: 'pending',
+        };
+        await store.db.insert('xbot_payments', payment);
+        let out;
+        try {
+          out = await pay.collect({ phone: payment.phone, amount, orderId: payment.id });
+        } catch (err) {
+          await store.db.update('xbot_payments', `?id=eq.${encodeURIComponent(payment.id)}`, { status: 'failed' }).catch(() => {});
+          await store.addNotification(a.id, {
+            type: 'payment_failed',
+            title: 'Malipo yameshindikana',
+            message: err instanceof Error ? err.message : 'Ombi la malipo halikuweza kukamilika.',
+          }).catch(() => {});
+          throw err;
+        }
+        const providerRef = out?.reference || out?.transaction_id || out?.order_id || null;
+        if (providerRef) {
+          await store.db.update('xbot_payments', `?id=eq.${encodeURIComponent(payment.id)}`, { provider_ref: String(providerRef) });
+          payment.provider_ref = String(providerRef);
+        }
+        return json(res, 200, { payment, message: 'Ombi limetumwa. Angalia simu yako, thibitisha malipo kwa PIN.', provider: out });
+      }
+
+      if (p === '/api/pay/webhook' && req.method === 'POST') {
+        const b = await readBody(req);
+        const oid = String(b.order_id || b.orderId || '').trim();
+        if (!oid) return json(res, 200, { ok: true });
+        const rows = await store.db.select('xbot_payments', `?select=*&id=eq.${encodeURIComponent(oid)}`);
+        if (rows?.[0]) await confirmPayment(rows[0]);
+        return json(res, 200, { ok: true });
+      }
+
+      if (p.startsWith('/api/pay/') && req.method === 'GET') {
+        const pid = p.split('/')[3];
+        const rows = await store.db.select('xbot_payments', `?select=*&id=eq.${encodeURIComponent(pid)}`);
         if (!rows?.[0]) return json(res, 404, { error: 'Malipo hayakupatikana' });
         const payment = await confirmPayment(rows[0]);
         const bundle = store.settings.bundles.find(b => b.id === payment.bundle_id) || null;
         const account = await store.accountById(payment.account_id).catch(() => null);
-        return json(res, 200, { payment, receipt: payment.status === 'paid' ? {
-          id: payment.id, bundle: bundle?.label || bundle?.name || payment.bundle_id,
-          amount_tzs: payment.amount_tzs, phone: payment.phone, paid_number: account?.paid_number || payment.phone,
-          paid_until: account?.paid_until || null, extra_numbers: account?.extra_numbers ?? null,
-          date: payment.created_at || new Date().toISOString() } : null });
+        return json(res, 200, {
+          payment,
+          receipt: payment.status === 'paid' ? buildReceipt(payment, bundle, account) : null,
+        });
       }
-      if (p === '/api/pay/webhook' && req.method === 'POST') {
-        const b = await body(req);
-        const rows = await store.db.select('xbot_payments', `?select=*&id=eq.${b.order_id || b.orderId || ''}`);
-        if (rows?.[0]) await confirmPayment(rows[0]);
+
+      // ---------- Referrals ----------
+      if (p === '/api/referral') {
+        const a = await store.accountById(url.searchParams.get('account_id') || url.searchParams.get('accountId') || '');
+        if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
+        const [refs, allAccounts, allPayments] = await Promise.all([
+          store.db.select('xbot_referrals', `?select=*&referrer_id=eq.${encodeURIComponent(a.id)}&order=created_at.desc`).catch(() => []),
+          store.db.select('xbot_accounts', '?select=id,paid_until,created_at').catch(() => []),
+          store.db.select('xbot_payments', '?select=account_id,status').catch(() => []),
+        ]);
+        const safeRefs = (refs || []).filter(r => r.referee_id !== a.id);
+        const accSet = new Set((allAccounts || []).map(x => x.id));
+        const paidAccSet = new Set((allPayments || []).filter(x => x.status === 'paid').map(x => x.account_id));
+        const rewarded = safeRefs.filter(r => r.rewarded).length;
+        const pending = safeRefs.filter(r => !r.rewarded).length;
+        const rewardDays = Number(store.settings.referral_reward_days ?? 7);
+        const maxRewards = Number(store.settings.referral_max_rewards ?? 0);
+        return json(res, 200, {
+          code: a.referral_code,
+          referral_code: a.referral_code,
+          campaign_enabled: store.settings.referral_enabled !== false,
+          require_paid: store.settings.referral_require_paid !== false,
+          max_rewards: maxRewards,
+          note: store.settings.referral_note || '',
+          invited: safeRefs.length,
+          pending,
+          paid: safeRefs.filter(r => paidAccSet.has(r.referee_id) || r.rewarded).length,
+          rewarded,
+          reward_days: rewardDays,
+          earned_days: rewarded * rewardDays,
+          referrals: safeRefs.map(r => {
+            const rawId = String(r.referee_id || '').replace(/^acc_/, '').toUpperCase();
+            const privateLabel = rawId ? `XBT-••${rawId.slice(-4)}` : 'XBT-••••';
+            const hasPaid = paidAccSet.has(r.referee_id) || Boolean(r.rewarded);
+            return {
+              id: r.id,
+              referee_short: privateLabel,
+              registered: accSet.has(r.referee_id) || true,
+              payment_status: hasPaid ? 'paid' : 'pending',
+              rewarded: Boolean(r.rewarded),
+              reward_days: r.rewarded ? rewardDays : 0,
+              created_at: r.created_at || null,
+            };
+          }),
+        });
+      }
+
+      // ---------- Admin Auth (Server-Side) ----------
+      if (p === '/api/admin/auth/status' && req.method === 'GET') {
+        return json(res, 200, {
+          configured: checkAdminConfigured(),
+          env_configured: Boolean(cfg.adminKey),
+          authenticated: isAuthorizedAdmin(req),
+          owner_name: store.settings.owner_name || 'MICKNELLA',
+        });
+      }
+
+      if (p === '/api/admin/auth/setup' && req.method === 'POST') {
+        if (checkAdminConfigured()) {
+          return json(res, 409, { error: 'Admin password tayari imewekwa.' });
+        }
+        const b = await readBody(req);
+        const passcode = String(b.passcode || '').trim();
+        if (passcode.length < 6) return json(res, 400, { error: 'Weka nenosiri lenye angalau herufi 6.' });
+        const hashed = hashPasscode(passcode);
+        await store.setSetting('admin_key_hash', hashed);
+        const token = issueAdminToken();
+        return json(res, 200, { ok: true, token, owner_name: store.settings.owner_name || 'MICKNELLA' });
+      }
+
+      if (p === '/api/admin/auth/login' && req.method === 'POST') {
+        if (!checkAdminConfigured()) {
+          return json(res, 409, { error: 'Admin password haijawekwa bado. Weka mpya kwanza.' });
+        }
+        const b = await readBody(req);
+        if (!verifyAdminPasscode(b.passcode || b.key || '')) {
+          return json(res, 401, { error: 'Nenosiri la admin si sahihi.' });
+        }
+        const token = issueAdminToken();
+        return json(res, 200, { ok: true, token, owner_name: store.settings.owner_name || 'MICKNELLA' });
+      }
+
+      if (p === '/api/admin/auth/logout' && req.method === 'POST') {
+        const auth = String(req.headers.authorization || '');
+        if (auth.startsWith('Bearer ')) adminTokens.delete(auth.slice(7).trim());
         return json(res, 200, { ok: true });
       }
+
+      // ---------- Protected Admin API ----------
       if (p.startsWith('/api/admin/')) {
-        if (!cfg.adminKey || req.headers['x-admin-key'] !== cfg.adminKey) return json(res, 401, { error: 'Admin key si sahihi' });
-        if (['/api/admin/users','/api/admin/sessions','/api/admin/payments'].includes(p)) {
+        if (!isAuthorizedAdmin(req)) return json(res, 401, { error: 'Huna ruhusa ya admin. Ingia tena.' });
+
+        if (['/api/admin/users', '/api/admin/sessions', '/api/admin/payments'].includes(p)) {
           const table = p.endsWith('users') ? 'xbot_accounts' : p.endsWith('sessions') ? 'xbot_sessions' : 'xbot_payments';
-          const rows = await store.db.select(table, '?select=*&order=created_at.desc&limit=200');
-          return json(res, 200, { [p.split('/')[3]]: rows, rows });
+          const rows = (await store.db.select(table, '?select=*&order=created_at.desc&limit=200')) || [];
+          const safeRows = p.endsWith('users')
+            ? rows.map(r => publicAccount(r))
+            : p.endsWith('sessions')
+              ? rows.map(s => ({ ...s, live_status: sessions.info(s.id).status }))
+              : rows;
+          return json(res, 200, { [p.split('/')[3]]: safeRows, rows: safeRows });
         }
-        if (p === '/api/admin/bundles' && req.method === 'GET') return json(res, 200, { bundles: store.settings.bundles });
+
+        if (p === '/api/admin/referrals' && req.method === 'GET') {
+          const [refs, accounts] = await Promise.all([
+            store.db.select('xbot_referrals', '?select=*&order=created_at.desc&limit=200').catch(() => []),
+            store.db.select('xbot_accounts', '?select=*&limit=200').catch(() => []),
+          ]);
+          const accMap = new Map((accounts || []).map(a => [a.id, a]));
+          const rows = (refs || []).map(r => ({
+            ...r,
+            referrer_code: accMap.get(r.referrer_id)?.referral_code || r.referrer_id,
+            referee_number: accMap.get(r.referee_id)?.paid_number || null,
+            reward_days: Number(store.settings.referral_reward_days ?? 7),
+          }));
+          return json(res, 200, { referrals: rows, rows, reward_days: Number(store.settings.referral_reward_days ?? 7) });
+        }
+
+        if (p === '/api/admin/bundles' && req.method === 'GET') {
+          return json(res, 200, { bundles: store.settings.bundles || [] });
+        }
+
+        if (p.startsWith('/api/admin/bundles/') && req.method === 'DELETE') {
+          const bid = p.split('/')[4];
+          const next = (store.settings.bundles || []).filter(x => x.id !== bid);
+          await store.setSetting('bundles', next);
+          return json(res, 200, { bundles: next });
+        }
+
         if (p.startsWith('/api/admin/bundles')) {
-          const b = await body(req);
-          const bundles = [...store.settings.bundles];
+          const b = await readBody(req);
+          const bundles = [...(store.settings.bundles || [])];
           const bid = p.split('/')[4] || b.id;
           const i = bundles.findIndex(x => x.id === bid);
-          const item = { ...(i>=0?bundles[i]:{}), ...b, id: bid || id('bundle_') };
-          if (i>=0) bundles[i]=item; else bundles.push(item);
-          await store.setSetting('bundles', bundles);
-          return json(res, 200, { bundles });
+          const price = Number(b.price_tzs ?? b.price ?? (i >= 0 ? bundles[i].price_tzs : 0));
+          const label = String(b.label || b.name || (i >= 0 ? bundles[i].label : 'Kifurushi')).trim();
+          const featured = Boolean(b.featured ?? (i >= 0 ? bundles[i].featured : false));
+          const item = {
+            ...(i >= 0 ? bundles[i] : {}),
+            ...b,
+            id: bid || id('bundle_'),
+            label,
+            name: label,
+            days: Number(b.days ?? (i >= 0 ? bundles[i].days : 1)),
+            price_tzs: price,
+            price,
+            extra_numbers: Number(b.extra_numbers ?? (i >= 0 ? bundles[i].extra_numbers : 0)),
+            active: b.active !== false,
+            featured,
+          };
+          const normalized = featured
+            ? bundles.map(x => ({ ...x, featured: false }))
+            : bundles;
+          if (i >= 0) normalized[i] = item; else normalized.push(item);
+          await store.setSetting('bundles', normalized);
+          return json(res, 200, { bundles: normalized, bundle: item });
         }
-        if (p === '/api/admin/settings' && req.method === 'GET') return json(res, 200, { settings: store.settings });
+
+        if (p.startsWith('/api/admin/payments/') && p.endsWith('/verify') && req.method === 'POST') {
+          const pid = p.split('/')[4];
+          const payment = await store.paymentById(pid);
+          if (!payment) return json(res, 404, { error: 'Malipo hayakupatikana' });
+          const updated = await confirmPayment(payment);
+          const bundle = store.settings.bundles.find(b => b.id === updated.bundle_id) || null;
+          const account = await store.accountById(updated.account_id).catch(() => null);
+          return json(res, 200, {
+            payment: updated,
+            verified: updated.status === 'paid',
+            receipt: updated.status === 'paid' ? buildReceipt(updated, bundle, account) : null,
+          });
+        }
+
+        if (p.startsWith('/api/admin/sessions/') && req.method === 'DELETE') {
+          const sid = p.split('/')[4];
+          await sessions.stop(sid);
+          await store.db.remove('xbot_sessions', `?id=eq.${encodeURIComponent(sid)}`);
+          return json(res, 200, { ok: true });
+        }
+
+        if (p === '/api/admin/settings' && req.method === 'GET') {
+          return json(res, 200, { settings: store.publicSettings() });
+        }
+
         if (p === '/api/admin/overview') {
-          const [accounts, sess, payments] = await Promise.all([
-            store.db.select('xbot_accounts', '?select=*&order=created_at.desc&limit=200'),
-            store.db.select('xbot_sessions', '?select=*&order=created_at.desc&limit=200'),
-            store.db.select('xbot_payments', '?select=*&order=created_at.desc&limit=200')]);
-          return json(res, 200, { accounts, sessions: sess, payments, settings: store.settings });
+          const [accounts, sess, payments, refs] = await Promise.all([
+            store.db.select('xbot_accounts', '?select=*&order=created_at.desc&limit=200').catch(() => []),
+            store.db.select('xbot_sessions', '?select=*&order=created_at.desc&limit=200').catch(() => []),
+            store.db.select('xbot_payments', '?select=*&order=created_at.desc&limit=200').catch(() => []),
+            store.db.select('xbot_referrals', '?select=*&order=created_at.desc&limit=200').catch(() => []),
+          ]);
+          const revenue = (payments || []).filter(x => x.status === 'paid').reduce((s, x) => s + Number(x.amount_tzs || 0), 0);
+          return json(res, 200, {
+            accounts: (accounts || []).map(publicAccount),
+            sessions: (sess || []).map(s => ({ ...s, live_status: sessions.info(s.id).status })),
+            payments: payments || [],
+            referrals: refs || [],
+            revenue_tzs: revenue,
+            settings: store.publicSettings(),
+          });
         }
-        if (p === '/api/admin/settings' && ['POST','PUT','PATCH'].includes(req.method)) {
-          const raw = await body(req); const b = raw.settings || raw;
-          for (const [k, v] of Object.entries(b)) await store.setSetting(k, v);
-          return json(res, 200, { settings: store.settings });
+
+        if (p === '/api/admin/settings' && ['POST', 'PUT', 'PATCH'].includes(req.method)) {
+          const raw = await readBody(req);
+          const b = raw.settings || raw;
+          for (const [k, v] of Object.entries(b)) {
+            if (k === 'admin_key_hash' || k.startsWith('notif:') || k.startsWith('events:') || k.startsWith('prefs:')) continue;
+            await store.setSetting(k, v);
+          }
+          return json(res, 200, { settings: store.publicSettings() });
         }
+
         if (p === '/api/admin/channels' && req.method === 'GET') {
-          return json(res, 200, { main_channel: store.settings.main_channel,
-            channels: store.settings.follow_channels || [], auto_react: store.settings.auto_react });
+          return json(res, 200, {
+            main_channel: store.settings.main_channel,
+            channels: store.settings.follow_channels || [],
+            auto_react: store.settings.auto_react,
+          });
         }
+
         if (p === '/api/admin/channels' && req.method === 'POST') {
-          const b = await body(req);
+          const b = await readBody(req);
           const invite = String(b.invite || b.url || '').trim();
-          if (!/whatsapp\.com\/channel\/[A-Za-z0-9]+/.test(invite)) return json(res, 400, { error: 'Weka link sahihi ya WhatsApp channel' });
+          if (!/whatsapp\.com\/channel\/[A-Za-z0-9]+/.test(invite)) {
+            return json(res, 400, { error: 'Weka link sahihi ya WhatsApp channel.' });
+          }
           const channels = [...(store.settings.follow_channels || [])];
-          if (!channels.some(c => (c.invite || c) === invite)) channels.push({ invite, jid: null, name: b.name || null });
+          if (!channels.some(c => (c.invite || c) === invite)) {
+            channels.push({ invite, jid: null, name: b.name ? String(b.name).trim() : null });
+          }
           await store.setSetting('follow_channels', channels);
           return json(res, 200, { channels });
         }
+
         if (p === '/api/admin/channels/follow' && req.method === 'POST') {
           const results = await sessions.followAllChannels();
           return json(res, 200, { ok: true, live: results.length, results });
         }
+
         if (p.startsWith('/api/admin/channels/') && req.method === 'DELETE') {
           const idx = Number(p.split('/')[4]);
           const channels = [...(store.settings.follow_channels || [])];
-          channels.splice(idx, 1);
-          await store.setSetting('follow_channels', channels);
+          if (Number.isInteger(idx) && idx >= 0 && idx < channels.length) {
+            channels.splice(idx, 1);
+            await store.setSetting('follow_channels', channels);
+          }
           return json(res, 200, { channels });
         }
+
         if (p === '/api/admin/grant' && req.method === 'POST') {
-          const { account_id, days } = await body(req);
-          const a = await store.accountById(account_id);
-          if (!a) return json(res, 404, { error: 'Account haikupatikana' });
+          const { account_id, days } = await readBody(req);
+          const grantDays = Number(days);
+          if (!Number.isFinite(grantDays) || grantDays <= 0 || grantDays > 3650) {
+            return json(res, 400, { error: 'Weka idadi sahihi ya siku (1–3650).' });
+          }
+          const a = await store.accountById(account_id || '');
+          if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
           const base = Math.max(Date.now(), Date.parse(a.paid_until || 0) || 0);
-          await store.db.update('xbot_accounts', `?id=eq.${a.id}`, { paid_until: new Date(base + Number(days) * 864e5).toISOString() });
-          return json(res, 200, { ok: true });
+          const paidUntil = new Date(base + grantDays * 864e5).toISOString();
+          await store.db.update('xbot_accounts', `?id=eq.${encodeURIComponent(a.id)}`, { paid_until: paidUntil });
+          return json(res, 200, { ok: true, paid_until: paidUntil });
         }
       }
 
-      if (p === '/api/sessions' && req.method === 'GET') {
-        const a = await store.accountById(url.searchParams.get('account_id') || url.searchParams.get('accountId') || '');
-        if (!a) return json(res, 404, { error: 'Account haikupatikana' });
-        const list = await store.sessionsOf(a.id);
-        return json(res, 200, { sessions: list.map(s => ({ ...s, live: sessions.info(s.id), status: sessions.info(s.id).status })) });
+      // ---------- Brand Logo Asset ----------
+      if (p === '/xbot.webp') {
+        const b64 = path.join(assetsDir, 'xbot.webp.b64');
+        if (fs.existsSync(b64)) {
+          res.writeHead(200, { 'Content-Type': 'image/webp', 'Cache-Control': 'public, max-age=86400' });
+          return res.end(Buffer.from(fs.readFileSync(b64, 'utf8'), 'base64'));
+        }
       }
-      if (p.startsWith('/api/sessions/')) {
-        const sid = p.split('/')[3];
-        if (req.method === 'DELETE') { await sessions.stop(sid); await store.db.remove('xbot_sessions', `?id=eq.${sid}`); return json(res, 200, { ok: true }); }
-        const info = sessions.info(sid);
-        const qr = info.qr ? await QRCode.toDataURL(info.qr) : null;
-        return json(res, 200, { session: { id: sid, ...info, qr }, ...info, qr,
-          pairing_code: info.pairingCode, pairing_error: info.pairing_error });
+
+      // ---------- Built Vite React SPA ----------
+      if (fs.existsSync(distDir)) {
+        const safeRel = p === '/' ? 'index.html' : p.replace(/^\/+/, '');
+        const candidate = path.resolve(distDir, safeRel);
+        if (candidate.startsWith(distDir + path.sep) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          const ext = path.extname(candidate).toLowerCase();
+          res.writeHead(200, {
+            'Content-Type': MIME[ext] || 'application/octet-stream',
+            'X-Content-Type-Options': 'nosniff',
+            ...(ext !== '.html' ? { 'Cache-Control': 'public, max-age=3600' } : { 'Cache-Control': 'no-cache' }),
+          });
+          return res.end(fs.readFileSync(candidate));
+        }
+        // SPA Fallback for all client-side routes
+        const indexHtml = path.join(distDir, 'index.html');
+        if (!p.startsWith('/api/') && fs.existsSync(indexHtml)) {
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'no-cache',
+          });
+          return res.end(fs.readFileSync(indexHtml));
+        }
       }
-      if (p === '/api/referral') {
-        const a = await store.accountById(url.searchParams.get('account_id') || url.searchParams.get('accountId') || '');
-        if (!a) return json(res, 404, { error: 'Account haikupatikana' });
-        const refs = await store.db.select('xbot_referrals', `?select=*&referrer_id=eq.${a.id}`).catch(() => []);
-        return json(res, 200, { code: a.referral_code, referral_code: a.referral_code, invited: (refs||[]).length,
-          paid: (refs||[]).filter(r=>r.rewarded).length, rewarded: (refs||[]).filter(r=>r.rewarded).length,
-          reward_days: store.settings.referral_reward_days });
-      }
-      // Static website — every place its own page/route
-      if (p === '/xbot.webp') { const b64 = path.join(pub, '..', 'assets', 'xbot.webp.b64'); if (fs.existsSync(b64)) { res.writeHead(200, { 'Content-Type': 'image/webp' }); return res.end(Buffer.from(fs.readFileSync(b64, 'utf8'), 'base64')); } }
-      // Kila mahali ukurasa wake — separate page file per route (xmonitor style)
-      const PAGES = { '/': 'index.html', '/pair': 'pair.html', '/bots': 'bots.html',
-        '/bundles': 'bundles.html', '/referral': 'referral.html', '/admin': 'admin.html',
-        '/receipt': 'receipt.html', '/account': 'account.html' };
-      // Live games: hub + one page per game, assets under /games/
-      const isGamePage = p === '/games' || /^\/games\/(ttt|chess|connect4|2048|snake|memory|mines|slots|roulette|blackjack)$/.test(p);
-      const file = isGamePage ? 'games/index.html'
-        : PAGES[p] || PAGES[p.replace(/\/+$/, '')] || p.slice(1);
-      const full = path.join(pub, file);
-      if (full.startsWith(pub) && fs.existsSync(full) && fs.statSync(full).isFile()) {
-        res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream' });
-        return res.end(fs.readFileSync(full));
-      }
+
       return json(res, 404, { error: 'Haikupatikana' });
-    } catch (e) { return json(res, 500, { error: e.message }); }
+    } catch (e) {
+      return json(res, e.status || 500, { error: e.message || 'Hitilafu ya seva' });
+    }
   });
 }

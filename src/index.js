@@ -1,16 +1,18 @@
 import { loadConfig } from './config.js';
-import { Supabase } from './supabase.js';
+import { Supabase, MemoryDb } from './supabase.js';
 import { Store } from './store.js';
 import { SessionManager } from './sessions.js';
 import { createServer } from './server.js';
 import { handleCommand, extractInteractiveCommand } from './commands.js';
-import { loadProcessed } from './dedupe.js';
 
-const cfg = loadConfig();
-const db = new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
+const cfg = loadConfig(process.env, { allowMissingDb: true });
+const useMemoryDb = !cfg.supabaseUrl || !cfg.supabaseKey;
+if (useMemoryDb) {
+  console.warn('[AI Studio] SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set — using in-memory database (data resets on restart).');
+}
+const db = useMemoryDb ? new MemoryDb() : new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
 const store = new Store(db);
-await store.loadSettings(); // Supabase only; fail fast if unreachable
-await loadProcessed(db).catch(e => console.error('processed preload', e.message));
+await store.loadSettings();
 
 const sessions = new SessionManager({
   db, store, settings: store.settings,
@@ -27,6 +29,42 @@ const sessions = new SessionManager({
   },
 });
 
-await sessions.restoreAll().catch(e => console.error('restore', e.message));
-createServer({ cfg, store, sessions }).listen(cfg.port, () =>
-  console.log(`XBOT platform live on :${cfg.port}`));
+if (!useMemoryDb) {
+  await sessions.restoreAll().catch(e => console.error('restore', e.message));
+}
+
+// Enforce trial & subscription expiration on the backend every 60 seconds.
+const enforceTimer = setInterval(async () => {
+  for (const [sid, entry] of [...sessions.live.entries()]) {
+    if (entry.status !== 'connected') continue;
+    try {
+      const rows = await db.select('xbot_sessions', `?select=account_id&id=eq.${encodeURIComponent(sid)}`);
+      const accountId = rows?.[0]?.account_id;
+      if (!accountId) continue;
+      const account = await store.accountById(accountId);
+      if (account && !store.isActive(account)) {
+        await sessions.stop(sid);
+        await db.update('xbot_sessions', `?id=eq.${encodeURIComponent(sid)}`, {
+          status: 'expired',
+          updated_at: new Date().toISOString(),
+        }).catch(() => {});
+        await store.addNotification(accountId, {
+          type: 'bot_disconnected',
+          title: 'Kifurushi kimeisha',
+          message: 'Bot yako imesimamishwa kwa sababu muda wa huduma umeisha. Lipia kifurushi kuendelea.',
+        }).catch(() => {});
+        await store.addBotEvent(accountId, {
+          sessionId: sid,
+          type: 'expired',
+          title: 'Bot imesimamishwa',
+          message: 'Muda wa majaribio au kifurushi umeisha.',
+          number: entry.number || null,
+        }).catch(() => {});
+      }
+    } catch { /* keep loop alive */ }
+  }
+}, 60_000);
+enforceTimer.unref?.();
+
+createServer({ cfg, store, sessions }).listen(cfg.port, '0.0.0.0', () =>
+  console.log(`XBOT platform live on http://0.0.0.0:${cfg.port}`));

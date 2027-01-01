@@ -28,17 +28,6 @@ export function claimMessage(sessionId, msg, db = null) {
 
 export const _resetDedupe = () => seen.clear();
 
-// On boot, reload recent processed ids from Supabase so a restart/redelivery
-// never re-answers a command. Memory is only a cache of the Supabase record.
-export async function loadProcessed(db, limit = 5000) {
-  if (!db?.select) return 0;
-  const rows = await db.select('xbot_processed',
-    `?select=id&order=created_at.desc&limit=${limit}`);
-  for (const r of rows || []) if (r.id) seen.set(r.id, Date.now());
-  while (seen.size > MAX) seen.delete(seen.keys().next().value);
-  return (rows || []).length;
-}
-
 // History sync / append / old messages are not new commands.
 export function isFreshMessage(msg, type, nowMs = Date.now(), maxAgeMs = 120000) {
   if (type && type !== 'notify') return false;

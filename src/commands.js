@@ -21,9 +21,8 @@ const STARTED_AT = Date.now();
 const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: false, antidelete: true };
 const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun & Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Owner'];
 
-// Ephemeral in-memory state only (live games, stopwatch). Warnings, settings,
-// toggles and bans persist in Supabase via ctx.store (xbot_settings).
-const state = { games: new Map(), stopwatch: new Map() };
+// In-memory state (games, warnings). Settings/toggles/bans persist via ctx.store when present.
+const state = { games: new Map(), warnings: new Map(), stopwatch: new Map() };
 
 // ---------- small helpers ----------
 const pick = a => a[Math.floor(Math.random() * a.length)];
@@ -282,12 +281,12 @@ async function requireAdmin(ctx, { botAdmin = true } = {}) {
 }
 async function saveSetting(ctx, key, value) {
   ctx.settings = ctx.settings || {};
-  // Persist to Supabase first; a failed write must not claim success.
-  if (typeof ctx.store?.setSetting === 'function') await ctx.store.setSetting(key, value);
-  else if (typeof ctx.store?.set === 'function') await ctx.store.set(key, value);
   ctx.settings[key] = value;
+  try {
+    if (typeof ctx.store?.setSetting === 'function') await ctx.store.setSetting(key, value);
+    else if (typeof ctx.store?.set === 'function') await ctx.store.set(key, value);
+  } catch { /* setting still applies for this run */ }
 }
-const warningsMap = ctx => ({ ...(setting(ctx, 'warnings', {}) || {}) });
 async function setGroupToggle(ctx, name, value) {
   const key = `group_${name}`;
   const map = { ...(setting(ctx, key, {}) || {}), [ctx.jid]: value };
@@ -655,33 +654,28 @@ def('Group', 'warn', 'Warn a member (kicked at the warn limit)', 'warn @user', a
   const [target] = targetsOf(ctx);
   if (!target) return usage(ctx, 'warn @user');
   const key = `${ctx.jid}:${target}`;
-  const warnings = warningsMap(ctx);
-  const count = (warnings[key] || 0) + 1;
+  const count = (state.warnings.get(key) || 0) + 1;
   const limit = Number(setting(ctx, 'warnLimit', 3)) || 3;
   if (count >= limit) {
-    delete warnings[key];
-    await saveSetting(ctx, 'warnings', warnings);
+    state.warnings.delete(key);
     try { await ctx.sock.groupParticipantsUpdate(ctx.jid, [target], 'remove'); } catch { /* already gone */ }
     return reply(ctx, `⚠️ @${userPart(target)} reached ${limit} warnings and was removed.`, { mentions: [target] });
   }
-  warnings[key] = count;
-  await saveSetting(ctx, 'warnings', warnings);
+  state.warnings.set(key, count);
   return reply(ctx, `⚠️ @${userPart(target)} warned (${count}/${limit}).`, { mentions: [target] });
 });
 def('Group', 'unwarn', 'Clear warnings for a member', 'unwarn @user', async ctx => {
   if (!(await requireAdmin(ctx, { botAdmin: false }))) return;
   const [target] = targetsOf(ctx);
   if (!target) return usage(ctx, 'unwarn @user');
-  const warnings = warningsMap(ctx);
-  delete warnings[`${ctx.jid}:${target}`];
-  await saveSetting(ctx, 'warnings', warnings);
+  state.warnings.delete(`${ctx.jid}:${target}`);
   return reply(ctx, `✅ Warnings cleared for @${userPart(target)}.`, { mentions: [target] });
 });
 def('Group', 'warnings', 'Show warnings for a member', 'warnings @user', async ctx => {
   if (!isGroup(ctx)) return fail(ctx, 'This command works in a group only.');
   const [target] = targetsOf(ctx);
   if (!target) return usage(ctx, 'warnings @user');
-  return reply(ctx, `@${userPart(target)} has ${warningsMap(ctx)[`${ctx.jid}:${target}`] || 0} warning(s).`, { mentions: [target] });
+  return reply(ctx, `@${userPart(target)} has ${state.warnings.get(`${ctx.jid}:${target}`) || 0} warning(s).`, { mentions: [target] });
 });
 def('Group', 'delete', 'Delete a quoted message (bot must be admin)', 'delete (quote a message)', async ctx => {
   if (!(await requireAdmin(ctx))) return;
@@ -2101,9 +2095,7 @@ def('Owner', 'autoread', 'Auto-read incoming messages on/off', 'autoread on|off'
 });
 def('Owner', 'clearwarnings', 'Clear all warnings in this group', 'clearwarnings', async ctx => {
   if (!(await requireOwner(ctx))) return;
-  const warnings = warningsMap(ctx);
-  for (const key of Object.keys(warnings)) if (key.startsWith(`${ctx.jid}:`)) delete warnings[key];
-  await saveSetting(ctx, 'warnings', warnings);
+  for (const key of [...state.warnings.keys()]) if (key.startsWith(`${ctx.jid}:`)) state.warnings.delete(key);
   return reply(ctx, '✅ All warnings cleared for this chat.');
 });
 def('Owner', 'backup', 'Send settings as JSON (secrets hidden)', 'backup', async ctx => {

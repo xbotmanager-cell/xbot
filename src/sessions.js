@@ -118,7 +118,7 @@ export class SessionManager {
     });
     const alreadyPaired = !!(state.creds.registered || state.creds.me);
     const entry = {
-      sock, qr: null,
+      sock, qr: null, qrSeq: 0, qrUpdatedAt: null,
       pairingCode: alreadyPaired ? (state.creds.pairingCode || null) : null,
       pairing_error: null,
       status: alreadyPaired ? 'connecting' : 'pairing',
@@ -132,15 +132,36 @@ export class SessionManager {
       Promise.resolve(saveCreds(update)).catch(e => this.logger.error('saveCreds', e.message));
     });
     sock.ev.on('connection.update', async u => {
-      if (u.qr) { entry.qr = u.qr; entry._ready = true; }
+      if (u.qr) {
+        entry.qr = u.qr;
+        entry.qrSeq = (entry.qrSeq || 0) + 1;
+        entry.qrUpdatedAt = Date.now();
+        entry._ready = true;
+      }
       if (u.connection === 'open') {
         entry._ready = true;
+        entry.qr = null;
         entry.status = 'connected';
         entry.pairing_error = null;
         this.reconnects.delete(sessionRow.id);
         entry.number = (sock.user?.id || '').split(':')[0].split('@')[0] || entry.number;
         await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
           { status: 'connected', number: entry.number, updated_at: new Date().toISOString() }).catch(() => {});
+        // Trial begins ONLY upon first real successful bot deployment!
+        if (sessionRow.account_id && this.store?.activateTrialIfUnstarted) {
+          const res = await this.store.activateTrialIfUnstarted(sessionRow.account_id, entry.number).catch(() => null);
+          if (res?.account) {
+            entry._account = res.account;
+            entry._accountAt = Date.now();
+          }
+          if (!res?.started && this.store?.addNotification) {
+            await this.store.addNotification(sessionRow.account_id, {
+              type: 'bot_connected',
+              title: 'Bot imeunganishwa',
+              message: entry.number ? `Namba ${entry.number} iko hewani.` : 'Bot yako iko hewani.',
+            }).catch(() => {});
+          }
+        }
         // Every deployed bot automatically follows main + admin channels.
         this.followChannelsFor(entry).catch(e => this.logger.error(e));
       }
@@ -154,6 +175,20 @@ export class SessionManager {
           entry.pairing_error = pairingErrorMessage(u.lastDisconnect?.error || new Error('logged out'));
           await this.db.update('xbot_sessions', `?id=eq.${sessionRow.id}`,
             { status: 'logged_out', updated_at: new Date().toISOString() }).catch(() => {});
+          if (sessionRow.account_id && this.store?.addNotification) {
+            await this.store.addNotification(sessionRow.account_id, {
+              type: 'bot_disconnected',
+              title: 'Bot imekatika',
+              message: entry.number ? `Namba ${entry.number} imetolewa kwenye WhatsApp.` : 'Bot yako imetolewa kwenye WhatsApp.',
+            }).catch(() => {});
+            await this.store.addBotEvent?.(sessionRow.account_id, {
+              sessionId: sessionRow.id,
+              type: 'disconnected',
+              title: 'Bot imetolewa',
+              message: 'Imetolewa kwenye Vifaa Vilivyounganishwa.',
+              number: entry.number,
+            }).catch(() => {});
+          }
           return;
         }
         this.live.delete(sessionRow.id);
@@ -296,9 +331,15 @@ export class SessionManager {
   }
   info(sessionId) {
     const e = this.live.get(sessionId);
-    if (!e) return { status: 'offline', number: null, qr: null, pairingCode: null, pairing_code: null, pairing_error: null, error: null };
+    if (!e) {
+      return {
+        status: 'offline', number: null, qr: null, qr_seq: 0, qr_updated_at: null,
+        pairingCode: null, pairing_code: null, pairing_error: null, error: null,
+      };
+    }
     return {
       status: e.status, number: e.number, qr: e.qr,
+      qr_seq: e.qrSeq || 0, qr_updated_at: e.qrUpdatedAt || null,
       pairingCode: e.pairingCode, pairing_code: e.pairingCode,
       pairing_error: e.pairing_error || null, error: e.pairing_error || null,
     };
