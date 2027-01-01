@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
-import { channelsToFollow, followChannels, reactToChannelPost, forwardedFromChannel, withForwardedFromChannel, MAIN_CHANNEL_INVITE } from '../src/channels.js';
+import { channelsToFollow, followChannels, reactToChannelPost, forwardedFromChannel, withForwardedFromChannel, forwardEnabled, MAIN_CHANNEL_INVITE } from '../src/channels.js';
 
 const settings = { main_channel: { invite: MAIN_CHANNEL_INVITE, jid: null, name: 'XBOT' },
   follow_channels: [{ invite: 'https://whatsapp.com/channel/ABC1234567' }],
@@ -50,4 +50,22 @@ test('withForwardedFromChannel merges mentions, skips delete/react', () => {
   const early = withForwardedFromChannel({}, { text: 'hi' });
   assert.equal(early.contextInfo.isForwarded, true);
   assert.equal(early.contextInfo.forwardingScore, 999);
+});
+
+test('.forward toggle: default ON, per-session off strips forwarded marks only for that session', () => {
+  const s = { main_channel: { jid: '1203631@newsletter', name: 'XBOT' },
+    session_toggles: { ses_1: { forward: false }, ses_2: { forward: true } } };
+  assert.equal(forwardEnabled({}, 'ses_9'), true); // default ON
+  assert.equal(forwardEnabled(s, 'ses_1'), false);
+  assert.equal(forwardEnabled(s, 'ses_2'), true);
+  const off = withForwardedFromChannel(s, { text: 'hi', mentions: ['2557@s.whatsapp.net'] }, 'ses_1');
+  assert.equal(off.contextInfo, undefined);
+  assert.deepEqual(off.mentions, ['2557@s.whatsapp.net']);
+  const on = withForwardedFromChannel(s, { text: 'hi' }, 'ses_2');
+  assert.equal(on.contextInfo.forwardingScore, 999);
+  assert.equal(on.contextInfo.forwardedNewsletterMessageInfo.newsletterJid, '1203631@newsletter');
+  // Pre-marked content is stripped when off, other contextInfo kept.
+  const stripped = withForwardedFromChannel(s,
+    { text: 'hi', contextInfo: { isForwarded: true, forwardingScore: 999, mentionedJid: ['2557@s.whatsapp.net'] } }, 'ses_1');
+  assert.deepEqual(stripped.contextInfo, { mentionedJid: ['2557@s.whatsapp.net'] });
 });

@@ -108,7 +108,7 @@ test('.pair generates pairing code in WhatsApp; used number blocked', async () =
   assert.match(textOf(ctx2.sock), /already used its free trial/);
 });
 
-test('.pay/.buy sends HarakaPay prompt, confirms, extends, receipt; TZ only', async () => {
+test('.pay/.buy sends Pay USSD prompt, confirms, extends, receipt; TZ only', async () => {
   const db = fakeDb();
   const store = new Store(db);
   store.settings = { ...DEFAULT_SETTINGS };
@@ -116,8 +116,8 @@ test('.pay/.buy sends HarakaPay prompt, confirms, extends, receipt; TZ only', as
   const calls = [];
   const harakaPay = {
     key: 'test-key',
-    collect: async ({ phone, amount, orderId }) => { calls.push(['collect', phone, amount, orderId]); return { reference: 'REF1' }; },
-    status: async orderId => { calls.push(['status', orderId]); return { paid: true, raw: { reference: 'REF1' } }; },
+    collect: async ({ phone, amount, description, webhookUrl }) => { calls.push(['collect', phone, amount, description, webhookUrl]); return { order_id: 'HP-REF1' }; },
+    status: async orderId => { calls.push(['status', orderId]); return { paid: true, raw: { payment: { status: 'completed' } } }; },
   };
   const ctx = ctxFor('.buy week 0712345678', { store, account, harakaPay, payPollMs: 1, payPollAttempts: 3 });
   await handleCommand(ctx);
@@ -127,6 +127,11 @@ test('.pay/.buy sends HarakaPay prompt, confirms, extends, receipt; TZ only', as
   assert.match(out, /Paid until:/);
   assert.equal(calls[0][1], NUMBER);
   assert.equal(calls[0][2], 5000);
+  assert.match(calls[0][3], /XBOT .* bundle/);
+  assert.match(calls[0][4], /\/api\/pay\/webhook$/);
+  // status polled with the provider order_id, not the internal pay_ id
+  assert.equal(calls.find(c => c[0] === 'status')[1], 'HP-REF1');
+  assert.ok(!/haraka/i.test(out));
   assert.equal(db.tables.xbot_payments[0].status, 'paid');
   const after = await store.accountById(account.id);
   assert.ok(Date.parse(after.paid_until) > Date.now() + 6 * 864e5);

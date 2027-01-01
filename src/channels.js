@@ -101,11 +101,29 @@ export function forwardedFromChannel(settings = {}) {
   return info;
 }
 
+// Forwarded-from-channel effect: ON by default. The connected user (bot
+// owner) controls it per session with .forward on|off; the choice persists
+// in Supabase session_toggles[sessionId].forward. Other sessions unaffected.
+export function forwardEnabled(settings = {}, sessionId = null) {
+  const per = sessionId ? settings?.session_toggles?.[sessionId] : null;
+  if (per && 'forward' in per) return Boolean(per.forward);
+  if (!sessionId && typeof settings?.forward === 'boolean') return settings.forward; // no-session only
+  return true;
+}
+
 // Merge forwarded-from-channel context into any outgoing bot message content.
 // Delete/react are actions, not messages, so they are left untouched.
-export function withForwardedFromChannel(settings = {}, content = {}) {
+// When the session turned .forward off, no forwarded marks are added (and
+// any already present are stripped), so messages look normal.
+export function withForwardedFromChannel(settings = {}, content = {}, sessionId = null) {
   if (!content || typeof content !== 'object' || content.delete || content.react) return content;
   const existing = content.contextInfo || {};
+  if (!forwardEnabled(settings, sessionId)) {
+    if (!('isForwarded' in existing) && !('forwardingScore' in existing)
+      && !('forwardedNewsletterMessageInfo' in existing)) return content;
+    const { isForwarded, forwardingScore, forwardedNewsletterMessageInfo, ...rest } = existing;
+    return { ...content, contextInfo: rest };
+  }
   const contextInfo = { ...existing, ...forwardedFromChannel(settings) };
   const mentions = content.mentions || existing.mentionedJid;
   if (mentions?.length) contextInfo.mentionedJid = mentions;

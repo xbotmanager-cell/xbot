@@ -61,8 +61,8 @@ const withImageSock = async () => {
   return mockSock({ async downloadMediaMessage() { return png; } });
 };
 
-test('smart commands registered, unique, total 1038', () => {
-  assert.equal(countCommands(), 1038);
+test('smart commands registered, unique, total 1054', () => {
+  assert.equal(countCommands(), 1054);
   const names = COMMANDS.map(c => c.name);
   assert.equal(new Set(names).size, names.length);
   for (const n of ['imagine', 'voiceai', 'savestatus', 'checklink', 'shop', 'rpgshop', 'makepdf',
@@ -306,7 +306,7 @@ test('AI memory remembers and forgets', async () => {
     const sock = mockSock();
     await handleCommand(makeCtx('.memorychat my name is Amina', { sock, settings }));
     assert.match(texts(sock), /nimekumbuka/);
-    assert.equal(settings.ai_memory['255700000002'].length, 2);
+    assert.equal(settings.ai_memory['ses1:255700000002'].length, 2);
     const sock2 = mockSock();
     await handleCommand(makeCtx('.aimemory show', { sock: sock2, settings }));
     assert.match(texts(sock2), /my name is Amina/);

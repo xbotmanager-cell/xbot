@@ -8,6 +8,7 @@ import { messageText } from './messageEngine.js';
 import { loadProcessed } from './dedupe.js';
 import { Cluster } from './cluster.js';
 import { flushAnalytics, autoBackupSettings, applyPresenceAndBio } from './automation.js';
+import { sessionSetting } from './sessionSettings.js';
 
 const cfg = loadConfig(); // fail fast: Supabase-only, no memory fallback
 const db = new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
@@ -23,7 +24,7 @@ const sessions = new SessionManager({
   db, store, settings: store.settings, cluster,
   onMessage: async ({ sock, msg, session, account }) => {
     const jid = msg.key.remoteJid;
-    const prefix = store.settings.prefix || '.';
+    const prefix = sessionSetting(store.settings, session.id, 'prefix') || '.';
     // Tapped button/list row runs its command, same as typing it.
     // messageText covers media captions (image + ".stickerpack") and
     // ephemeral/viewOnce wrappers, not just plain/extended text.
@@ -64,7 +65,7 @@ const enforceTimer = setInterval(async () => {
       const accountId = rows?.[0]?.account_id;
       if (!accountId) continue;
       const account = await store.accountById(accountId);
-      if (account && !store.isActive(account)) {
+      if (account && !store.isActive(account, entry.number)) { // super admin never expires
         await sessions.stop(sid);
         await db.update('xbot_sessions', `?id=eq.${encodeURIComponent(sid)}`, {
           status: 'expired',

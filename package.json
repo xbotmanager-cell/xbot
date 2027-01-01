@@ -6,7 +6,10 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",
     "@whiskeysockets/baileys": "7.3.0",
+    "baileys": "npm:@whiskeysockets/baileys@^7.3.0",
+    "baileys-voip": "^0.1.4",
     "lucide-react": "^1.98.0",
+    "node-datachannel": "^0.33.7",
     "pino": "^9.5.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
@@ -17,7 +20,7 @@
     "typescript": "^7.1.2",
     "vite": "^8.4.6"
   },
-  "description": "XBOT WhatsApp bot platform: multi-session Baileys, Supabase, trial + HarakaPay bundles, referral, admin",
+  "description": "XBOT WhatsApp bot platform: multi-session Baileys, Supabase, trial + Pay bundles, referral, admin",
   "engines": {
     "node": ">=20"
   },
@@ -28,7 +31,7 @@
     "dev": "vite build && node src/index.js",
     "lint": "node --check src/*.js && tsc --noEmit",
     "start": "node scripts/ensure-dist.js && node src/index.js",
-    "test": "node --test test/core.test.js test/commands.test.js test/channels.test.js test/antidelete.test.js test/media.test.js test/games.test.js test/pairing.test.js test/cluster.test.js test/pair-pay.test.js test/automation.test.js test/smart.test.js test/messageEngine.test.js test/soundSticker.test.js"
+    "test": "node --test test/core.test.js test/commands.test.js test/channels.test.js test/antidelete.test.js test/media.test.js test/games.test.js test/pairing.test.js test/cluster.test.js test/pair-pay.test.js test/automation.test.js test/smart.test.js test/messageEngine.test.js test/soundSticker.test.js test/payments.test.js test/callAnswer.test.js test/sessionSettings.test.js test/viewOnce.test.js test/menuDesign.test.js"
   },
   "type": "module",
   "version": "1.0.0"

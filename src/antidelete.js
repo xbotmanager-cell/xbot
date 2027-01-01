@@ -3,10 +3,17 @@
 // it, the original is resent to the owner number (the paired number) with
 // sender/chat info. Owner toggles with .antidelete on|off (Supabase setting).
 import { withForwardedFromChannel } from './channels.js';
-import { unwrapMessage as engineUnwrap, messageText as engineText, findMedia, systemMessageKind } from './messageEngine.js';
+import { sessionSetting } from './sessionSettings.js';
+import { unwrapMessage as engineUnwrap, messageText as engineText, findMedia, isViewOnce, systemMessageKind } from './messageEngine.js';
 
-export const antideleteEnabled = (settings = {}) =>
-  settings.antidelete !== false && settings.anti_delete !== false;
+// Per-session toggle (session_toggles[sessionId].antidelete), ON default.
+export const antideleteEnabled = (settings = {}, sessionId = null) => {
+  if (sessionId) {
+    const per = settings?.session_toggles?.[sessionId];
+    return !(per && 'antidelete' in per) || Boolean(per.antidelete);
+  }
+  return settings.antidelete !== false && settings.anti_delete !== false;
+};
 
 const MAX_CACHE = 2000;
 const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
@@ -24,8 +31,12 @@ const userPart = jid => String(jid || '').split('@')[0].split(':')[0].replace(/\
 // original; handleAntidelete awaits entry.downloadPromise for the buffer.
 // Media is downloaded on arrival because after deletion it may be gone.
 // download(msg) -> Buffer, injected by sessions (Baileys).
-export async function cacheForAntidelete(cache, msg, settings = {}, download) {
-  if (!antideleteEnabled(settings) || !msg?.message || !msg.key?.id) return false;
+export async function cacheForAntidelete(cache, msg, settings = {}, download, sessionId = null) {
+  if (!msg?.message || !msg.key?.id) return false;
+  // View-once media is cached even when antidelete is OFF: the owner
+  // emoji-reaction reveal (.vv2 style, to DM) needs the original bytes,
+  // which are gone once the view-once is opened/expired.
+  if (!antideleteEnabled(settings, sessionId) && !isViewOnce(msg.message)) return false;
   const m = unwrapMessage(msg.message);
   if (m.protocolMessage) return false; // revoke/edit notices are not content
   // Status-mention/protocol/reaction/newsletter/group-status notices are
@@ -65,8 +76,8 @@ const quick = (command, text) => ({ type: 'quick_reply', id: `xbot:cmd:${encodeU
 
 // If msg is a delete (protocolMessage REVOKE), resend the cached original to
 // the paired/owner number. Returns true when a resend happened.
-export async function handleAntidelete(sock, cache, msg, settings = {}, logger = console) {
-  if (!antideleteEnabled(settings)) return false;
+export async function handleAntidelete(sock, cache, msg, settings = {}, logger = console, sessionId = null) {
+  if (!antideleteEnabled(settings, sessionId)) return false;
   const m = unwrapMessage(msg?.message);
   const proto = m.protocolMessage;
   // type 0 = REVOKE (delete for everyone)
@@ -99,7 +110,7 @@ export async function handleAntidelete(sock, cache, msg, settings = {}, logger =
     `💬 Chat: ${isStatus(chatJid) ? 'Status' : chatJid.endsWith('@g.us') ? `Group ${chatJid}` : `@${userPart(chatJid)}`}`,
     entry ? `🕐 Sent: ${new Date(entry.at).toLocaleString('en-GB', { timeZone: settings.timezone || 'Africa/Dar_es_Salaam' })}` : '⚠️ Original was not cached (sent before bot connected).',
   ].join('\n');
-  const buttonsOn = settings.buttons_enabled === true || settings.buttonsEnabled === true;
+  const buttonsOn = sessionSetting(settings, sessionId, 'buttons_enabled') === true;
   const buttons = [quick('menu', '📋 Menu'), quick('ping', '🏓 Ping'), quick('antidelete off', '🗑️ Antidelete off')];
   const footer = 'XBOT Antidelete';
   let content;
@@ -110,7 +121,7 @@ export async function handleAntidelete(sock, cache, msg, settings = {}, logger =
     if (kindKey === 'sticker' || kindKey === 'audio') {
       await sock.sendMessage(ownerJid, withForwardedFromChannel(settings,
         buttonsOn ? { interactive: { body: caption, footer, nativeFlow: { buttons } }, mentions: [sender] }
-          : { text: caption, mentions: [sender] })).catch(() => {});
+          : { text: caption, mentions: [sender] }, sessionId)).catch(() => {});
       content = { [kindKey]: entry.buffer, ...(kindKey === 'audio' ? { mimetype: entry.media.data.mimetype || 'audio/ogg; codecs=opus', ptt: Boolean(entry.media.data.ptt) } : {}) };
     } else {
       content = buttonsOn ? { interactive: {
@@ -128,13 +139,13 @@ export async function handleAntidelete(sock, cache, msg, settings = {}, logger =
       : { text: body, mentions: [sender] };
   }
   try {
-    await sock.sendMessage(ownerJid, withForwardedFromChannel(settings, content));
+    await sock.sendMessage(ownerJid, withForwardedFromChannel(settings, content, sessionId));
     return true;
   } catch (e) {
     logger.error?.('antidelete resend failed', e.message);
     // Plain fallback so the owner still gets it.
     await sock.sendMessage(ownerJid, withForwardedFromChannel(settings,
-      { text: `${header}${entry?.text ? `\n\n${entry.text}` : ''}`, mentions: [sender] })).catch(() => {});
+      { text: `${header}${entry?.text ? `\n\n${entry.text}` : ''}`, mentions: [sender] }, sessionId)).catch(() => {});
     return true;
   }
 }

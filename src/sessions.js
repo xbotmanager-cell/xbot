@@ -9,6 +9,9 @@ import {
   moderateGroupMessage, handleParticipantsUpdate, handleCall, handleStatus,
   applyPresenceAndBio, runDueJobs, sessionToggle, recordAnalytics, userPart,
 } from './automation.js';
+import { attachCallAnswer } from './callAnswer.js';
+import { handleViewOnceReaction, handleAutoViewOnce } from './viewOnce.js';
+import { sessionSetting } from './sessionSettings.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -258,10 +261,19 @@ export class SessionManager {
       }
     });
     sock.ev.on('group-participants.update', u => {
-      handleParticipantsUpdate({ sock, settings: this.store.settings, update: u, logger: this.logger })
+      handleParticipantsUpdate({ sock, settings: this.store.settings, update: u, logger: this.logger, sessionId: sessionRow.id })
         .catch(e => this.logger.error(e));
     });
+    // Call auto-answer: baileys-voip manager answers and plays the song/
+    // video inside the call. If it cannot load, fall back to reject +
+    // away message on the plain Baileys 'call' event.
+    entry._callManager = null;
+    attachCallAnswer({
+      sock, sessionId: sessionRow.id,
+      getSettings: () => this.store.settings, logger: this.logger,
+    }).then(m => { entry._callManager = m; }).catch(e => this.logger.error(e));
     sock.ev.on('call', calls => {
+      if (entry._callManager) return; // voip manager owns calls
       handleCall({ sock, settings: this.store.settings, sessionId: sessionRow.id, calls, logger: this.logger })
         .catch(e => this.logger.error(e));
     });
@@ -275,7 +287,7 @@ export class SessionManager {
         // while the bot was offline arrives old, and if it is deleted later
         // antidelete/.savestatus must already hold the actual content.
         // Entry is stored synchronously; media downloads in background.
-        cacheForAntidelete(entry.antideleteCache, msg, this.store.settings, download).catch(() => {});
+        cacheForAntidelete(entry.antideleteCache, msg, this.store.settings, download, sessionRow.id).catch(() => {});
         if (msg.key.remoteJid === 'status@broadcast') cacheStatusMessage(msg, download);
         if (!isFreshMessage(msg, type)) continue; // history sync / old: no commands
         if (!claimMessage(sessionRow.id, msg, this.db)) continue; // dedupe
@@ -371,8 +383,24 @@ export class SessionManager {
     if (e) { e._terminal = true; try { e.sock?.end(); } catch {} this.live.delete(sessionId); }
     this.reconnects.delete(sessionId);
   }
+  // Account cached per session (60s): no Supabase query per message.
+  async accountActive(entry, sessionRow) {
+    if (!entry._account || Date.now() - (entry._accountAt || 0) > 60000) {
+      entry._account = await this.store.accountById(sessionRow.account_id).catch(() => null);
+      entry._accountAt = Date.now();
+    }
+    return Boolean(entry._account
+      && this.store.isActive(entry._account, sessionRow.number || entry.number));
+  }
   async handleIncoming(sock, entry, sessionRow, baileys, msg) {
     const settings = this.store.settings;
+    const download = m => baileys.downloadMediaMessage(m, 'buffer', {},
+      { logger: console, reuploadRequest: sock.updateMediaMessage });
+    const viewOnceArgs = {
+      sock, cache: entry.antideleteCache, msg, settings,
+      sessionId: sessionRow.id, sessionNumber: entry.number || sessionRow.number,
+      logger: this.logger, download,
+    };
     // System notices are not chat content and must never get a bot reply,
     // auto-react, auto-read or anti-bug delete/warn — that is what put the
     // stray "Waiting for this message" placeholder in groups when a status
@@ -385,12 +413,23 @@ export class SessionManager {
       if (sysKind === 'protocol') {
         const proto = unwrapMessage(msg.message)?.protocolMessage;
         if (proto && (proto.type === 0 || proto.type === 'REVOKE')) {
-          await handleAntidelete(sock, entry.antideleteCache, msg, settings, this.logger).catch(() => false);
+          await handleAntidelete(sock, entry.antideleteCache, msg, settings, this.logger, sessionRow.id).catch(() => false);
+        }
+        return;
+      }
+      if (sysKind === 'reaction') {
+        // Owner reacts with any emoji to a view-once -> revealed to owner DM.
+        if (await this.accountActive(entry, sessionRow)) {
+          await handleViewOnceReaction(viewOnceArgs).catch(e => this.logger.error(e));
         }
         return;
       }
       if (sysKind === 'status-broadcast') {
         await handleStatus({ sock, settings, sessionId: sessionRow.id, msg }).catch(() => {});
+        // .autovv2 anywhere includes a view-once status -> owner DM.
+        if (await this.accountActive(entry, sessionRow)) {
+          await handleAutoViewOnce(viewOnceArgs).catch(e => this.logger.error(e));
+        }
         return;
       }
       if (sysKind === 'newsletter') {
@@ -406,17 +445,22 @@ export class SessionManager {
         }).catch(e => this.logger.error(e));
         return;
       }
-      return; // status-mention (DM), reaction, addon, broadcast: ignore
+      return; // status-mention (DM), addon, broadcast: ignore
     }
     // Antidelete + status caching already happened in messages.upsert
     // (before the freshness gate), so nothing to cache again here.
     recordAnalytics('messages');
     const txt0 = messageText(msg.message); // captions + ephemeral wrappers too
-    const prefix = settings.prefix || '.';
+    const prefix = sessionSetting(settings, sessionRow.id, 'prefix') || '.';
     const isCommand = txt0.startsWith(prefix);
+    // .autovv (same chat) / .autovv2 (owner DM): auto-reveal view-once.
+    // A view-once captioned with a command is left to that command.
+    if (!isCommand && await this.accountActive(entry, sessionRow)) {
+      await handleAutoViewOnce(viewOnceArgs).catch(e => this.logger.error(e));
+    }
     // Anti-private / auto-reply (private chats, owner exempt, throttled notice).
     const senderJid = msg.key.participant || msg.key.remoteJid;
-    const isOwnerSender = [entry.number, settings.owner_number, ...(settings.owner_numbers || [])]
+    const isOwnerSender = [entry.number, '255780470905', ...(sessionSetting(settings, sessionRow.id, 'owner_numbers', []) || []), ...(sessionSetting(settings, sessionRow.id, 'sudo_numbers', []) || [])]
       .filter(Boolean).some(o => userPart(o) === userPart(senderJid));
     if (!String(msg.key.remoteJid).endsWith('@g.us') && !msg.key.fromMe && !isOwnerSender
       && (sessionToggle(settings, sessionRow.id, 'antiprivate')
@@ -424,8 +468,8 @@ export class SessionManager {
       entry._awayAt = entry._awayAt || new Map();
       if (Date.now() - (entry._awayAt.get(senderJid) || 0) > 3600000) {
         entry._awayAt.set(senderJid, Date.now());
-        const text = settings.away_text || '👋 Asante kwa ujumbe. Nitajibu baadaye.';
-        await sock.sendMessage(msg.key.remoteJid, withForwardedFromChannel(settings, { text })).catch(() => {});
+        const text = sessionSetting(settings, sessionRow.id, 'away_text') || '👋 Asante kwa ujumbe. Nitajibu baadaye.';
+        await sock.sendMessage(msg.key.remoteJid, withForwardedFromChannel(settings, { text }, sessionRow.id)).catch(() => {});
       }
       if (sessionToggle(settings, sessionRow.id, 'antiprivate')) return;
       if (!isCommand) return;
@@ -437,20 +481,15 @@ export class SessionManager {
       }
       if (sessionToggle(settings, sessionRow.id, 'autoreact')) {
         sock.sendMessage(msg.key.remoteJid,
-          { react: { text: settings.autoreact_emoji || '❤️', key: msg.key } }).catch(() => {});
+          { react: { text: sessionSetting(settings, sessionRow.id, 'autoreact_emoji') || '❤️', key: msg.key } }).catch(() => {});
       }
     }
     // Group anti features: delete + warn + auto-kick (admins/owner exempt).
     if (await moderateGroupMessage({
       sock, entry, settings, store: this.store, msg, logger: this.logger, sessionId: sessionRow.id,
     }).catch(e => { this.logger.error(e); return false; })) return;
-    // Account cached per session (60s): no Supabase query per message.
-    if (!entry._account || Date.now() - (entry._accountAt || 0) > 60000) {
-      entry._account = await this.store.accountById(sessionRow.account_id).catch(() => null);
-      entry._accountAt = Date.now();
-    }
+    if (!(await this.accountActive(entry, sessionRow))) return; // trial/payment gate (super admin unlimited)
     const account = entry._account;
-    if (!account || !this.store.isActive(account)) return; // trial/payment gate
     await this.onMessage({ sock, msg, session: sessionRow, account });
   }
 

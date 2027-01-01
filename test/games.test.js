@@ -173,7 +173,7 @@ test('dedupe: same message once, history/old ignored; menu vertical', async () =
   assert.equal(isFreshMessage(msg, 'append'), false);
   assert.equal(isFreshMessage({ messageTimestamp: 1000 }, 'notify'), false);
   const menu = categoryMenu({ settings: {}, prefix: '.' }, 'AI');
-  assert.match(menu, /𖣘 ➤ \.ai\n/);
-  assert.match(menu, /𖣘 ➤ \.ask\n/);
+  assert.match(menu, /┃𖤍│➣ \.ai\n/);
+  assert.match(menu, /┃𖤍│➣ \.ask\n/);
   assert.doesNotMatch(menu, /· \./);
 });

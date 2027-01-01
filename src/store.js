@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { DEFAULT_SETTINGS } from './config.js';
+import { isSuperAdminAccount, isSuperAdminNumber, SUPER_ADMIN_NUMBER } from './superAdmin.js';
+export { SUPER_ADMIN_NUMBER, isSuperAdminNumber };
 
 export const id = (p = '') => p + crypto.randomBytes(8).toString('hex');
 export const hash = s => crypto.createHash('sha256').update(String(s)).digest('hex');
@@ -71,7 +73,8 @@ export class Store {
     const paid = await this.db.select('xbot_accounts', `?select=*&paid_number=eq.${encodeURIComponent(num)}`).catch(() => []);
     return paid?.[0] || null;
   }
-  trialState(account) {
+  trialState(account, number = null) {
+    if (isSuperAdminAccount(account, number)) return 'unlimited'; // owner: forever
     if (!account) return 'expired';
     const now = Date.now();
     if (account.paid_until && Date.parse(account.paid_until) > now) return 'paid';
@@ -79,12 +82,14 @@ export class Store {
     if (Date.parse(account.trial_ends_at) > now) return 'trial';
     return 'expired';
   }
-  isActive(account) {
+  isActive(account, number = null) {
+    if (isSuperAdminAccount(account, number)) return true;
     if (!account) return false;
-    const st = this.trialState(account);
-    return st === 'paid' || st === 'trial' || st === 'not_started';
+    const st = this.trialState(account, number);
+    return st === 'paid' || st === 'trial' || st === 'not_started' || st === 'unlimited';
   }
-  isPaid(account) {
+  isPaid(account, number = null) {
+    if (isSuperAdminAccount(account, number)) return true;
     return Boolean(account?.paid_until && Date.parse(account.paid_until) > Date.now());
   }
   // One free trial per NUMBER, forever (xbot_used_numbers, sql/005).
@@ -132,7 +137,7 @@ export class Store {
   // trial already ended and the account has not paid.
   async canPairNumber(account, number) {
     const num = String(number || '').replace(/\D/g, '');
-    if (!num) return { ok: true, used: null };
+    if (!num || isSuperAdminAccount(account, num)) return { ok: true, used: null, unlimited: isSuperAdminNumber(num) };
     const used = await this.usedNumber(num).catch(() => null);
     if (!used) return { ok: true, used: null };
     if (this.isPaid(account)) return { ok: true, used };
@@ -146,6 +151,16 @@ export class Store {
     if (!accountId) return null;
     const account = await this.accountById(accountId).catch(() => null);
     if (!account) return null;
+    if (isSuperAdminAccount(account, number)) {
+      // Owner number: unlimited forever. Remember it on the account so
+      // every later check knows, never start/expire a trial for it.
+      if (isSuperAdminNumber(number) && account.paid_number !== SUPER_ADMIN_NUMBER) {
+        account.paid_number = SUPER_ADMIN_NUMBER;
+        await this.db.update('xbot_accounts', `?id=eq.${encodeURIComponent(account.id)}`,
+          { paid_number: SUPER_ADMIN_NUMBER }).catch(() => {});
+      }
+      return { started: false, unlimited: true, account };
+    }
     // Used-number rule: this number already burned its free trial and the
     // account has not paid -> block (caller disconnects the session).
     const check = number ? await this.canPairNumber(account, number) : { ok: true, used: null };
@@ -218,7 +233,7 @@ export class Store {
     }).catch(() => {});
     return { started: true, trial_ends_at: trialEndsAt, account };
   }
-  allowedNumbers(account) { return this.settings.free_numbers + (account?.extra_numbers || 0); }
+  allowedNumbers(account, number = null) { return isSuperAdminAccount(account, number) ? 9999 : this.settings.free_numbers + (account?.extra_numbers || 0); }
   async sessionsOf(accountId) {
     return (await this.db.select('xbot_sessions', `?select=*&account_id=eq.${encodeURIComponent(accountId)}&order=created_at.asc`)) || [];
   }

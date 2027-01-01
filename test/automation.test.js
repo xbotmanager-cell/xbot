@@ -94,8 +94,8 @@ test('1000+ unique commands, no duplicate names or aliases', () => {
 
 test('automation menu is vertical, one command per line', () => {
   const menu = categoryMenu(makeCtx('.menu automation'), 'Automation');
-  assert.ok(menu.includes('𖣘 ➤ .antisticker\n'));
-  assert.ok(menu.includes('𖣘 ➤ .antibug\n'));
+  assert.ok(menu.includes('┃𖤍│➣ .antisticker\n'));
+  assert.ok(menu.includes('┃𖤍│➣ .antibug\n'));
   assert.ok(!menu.includes('· .'), 'no horizontal dot list');
 });
 
@@ -103,8 +103,9 @@ test('group + session toggles persist per group/session in Supabase settings', a
   const settings = { prefix: '.' };
   const sock = mockSock();
   await handleCommand(makeCtx('.antisticker on', { sock, settings }));
-  assert.equal(settings.group_antisticker[GROUP], true);
-  assert.equal(groupToggle(settings, 'antisticker', GROUP), true);
+  assert.equal(settings.group_antisticker.ses_1[GROUP], true);
+  assert.equal(groupToggle(settings, 'antisticker', GROUP, 'ses_1'), true);
+  assert.equal(groupToggle(settings, 'antisticker', GROUP, 'ses_2'), false);
   assert.equal(groupToggle(settings, 'antisticker', 'other@g.us'), false);
   await handleCommand(makeCtx('.autotyping on', { sock, settings, sender: BOT, jid: BOT }));
   assert.equal(settings.session_toggles.ses_1.autotyping, true);
@@ -113,7 +114,7 @@ test('group + session toggles persist per group/session in Supabase settings', a
   // antibug ON by default everywhere, can be turned off per group
   assert.equal(groupToggle(settings, 'antibug', GROUP), true);
   await handleCommand(makeCtx('.antibug off', { sock, settings }));
-  assert.equal(groupToggle(settings, 'antibug', GROUP), false);
+  assert.equal(groupToggle(settings, 'antibug', GROUP, 'ses_1'), false);
 });
 
 test('modaction: only bot owner changes it, not group admin', async () => {
@@ -186,7 +187,7 @@ test('antibug detection: invisible chars, exe file, mass mentions, clean passes'
 });
 
 test('moderation warn repeat -> auto-kick when bot is group admin; admin exempt', async () => {
-  const settings = { prefix: '.', group_antisticker: { [GROUP]: true }, warn_limit: 2, warnings: {} };
+  const settings = { prefix: '.', group_antisticker: { ses_1: { [GROUP]: true } }, session_settings: { ses_1: { warn_limit: 2 } }, warnings: {} };
   const sock = mockSock();
   const entry = { number: '255700000001' };
   const store = makeStore(settings);
@@ -207,7 +208,7 @@ test('moderation action delete = no warn; kick = immediate; antibug kicks', asyn
   const entry = { number: '255700000001' };
   // delete only
   let settings = {
-    group_antisticker: { [GROUP]: true }, warnings: {},
+    group_antisticker: { ses_1: { [GROUP]: true } }, warnings: {},
     session_moderation_action: { ses_1: 'delete' },
   };
   let sock = mockSock();
@@ -219,7 +220,7 @@ test('moderation action delete = no warn; kick = immediate; antibug kicks', asyn
   assert.ok(!sock.calls.some(c => c[0] === 'participants'));
   // kick immediately
   settings = {
-    group_antisticker: { [GROUP]: true }, warnings: {},
+    group_antisticker: { ses_1: { [GROUP]: true } }, warnings: {},
     session_moderation_action: { ses_1: 'kick' },
   };
   sock = mockSock();
@@ -330,7 +331,7 @@ test('new categories work: RPG, canvas card, sticker, photo edit, tools, islamic
   const sock = mockSock();
   await handleCommand(makeCtx('.rpgprofile', { sock, settings, sender: USER, jid: USER }));
   assert.match(lastText(sock), /RPG Profile/);
-  assert.ok(settings.rpg_profiles['255700000003']);
+  assert.ok(settings.rpg_profiles['ses_1:255700000003']);
   await handleCommand(makeCtx('.dailyreward', { sock, settings, sender: USER, jid: USER }));
   assert.match(lastText(sock), /Daily reward/);
   await handleCommand(makeCtx('.quoteimage Stay strong', { sock, settings, sender: USER, jid: USER }));
@@ -409,7 +410,7 @@ test('system notices: group status mention never triggers antibug/reply/react', 
   assert.equal(dispatched, 1);
 
   // Antigroupstatus ON: mention is deleted + warned per modaction (warn).
-  const settingsOn = { prefix: '.', warnings: {}, group_antigroupstatus: { [GROUP]: true } };
+  const settingsOn = { prefix: '.', warnings: {}, group_antigroupstatus: { ses_1: { [GROUP]: true } } };
   const storeOn = { settings: settingsOn, isActive: () => true, accountById: async () => ({ id: 'a1' }),
     async setSetting(k, v) { settingsOn[k] = v; } };
   const managerOn = new SessionManager({ db: {}, store: storeOn, settings: settingsOn, onMessage: async () => {} });
@@ -437,4 +438,34 @@ test('system notices: group status mention never triggers antibug/reply/react', 
     { main_channel: { jid: '1203631@newsletter' } },
   ), false);
   assert.equal(reactions.length, 0);
+});
+
+test('.forward on|off: owner only, per session, default ON, reply reflects new state', async () => {
+  const settings = { prefix: '.' };
+  const sock = mockSock();
+  // Default ON, and the status reply itself carries the forwarded effect.
+  await handleCommand(makeCtx('.forward', { sock, settings, sender: BOT, jid: BOT }));
+  assert.match(lastText(sock), /Channel-forward: ON/);
+  assert.equal(sock.sent.at(-1).content.contextInfo.forwardingScore, 999);
+  // Non-owner cannot change it.
+  await handleCommand(makeCtx('.forward off', { sock, settings, sender: ADMIN, jid: BOT }));
+  assert.equal(settings.session_toggles, undefined);
+  // Owner turns it off for this session only; confirmation is already plain.
+  await handleCommand(makeCtx('.forward off', { sock, settings, sender: BOT, jid: BOT }));
+  assert.equal(settings.session_toggles.ses_1.forward, false);
+  assert.equal(sessionToggle(settings, 'ses_1', 'forward'), false);
+  assert.equal(sessionToggle(settings, 'ses_2', 'forward'), true);
+  assert.match(lastText(sock), /Channel-forward: OFF/);
+  assert.equal(sock.sent.at(-1).content.contextInfo, undefined);
+  // Later replies on this session stay plain; another session still forwarded.
+  await handleCommand(makeCtx('.ping', { sock, settings, sender: BOT, jid: BOT }));
+  assert.equal(sock.sent.at(-1).content.contextInfo, undefined);
+  const other = makeCtx('.ping', { sock, settings, sender: BOT, jid: BOT });
+  other.session = { id: 'ses_2', number: '255700000009', status: 'connected' };
+  await handleCommand(other);
+  assert.equal(sock.sent.at(-1).content.contextInfo.forwardingScore, 999);
+  // Back on.
+  await handleCommand(makeCtx('.forward on', { sock, settings, sender: BOT, jid: BOT }));
+  assert.equal(settings.session_toggles.ses_1.forward, true);
+  assert.equal(sock.sent.at(-1).content.contextInfo.forwardingScore, 999);
 });

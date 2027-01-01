@@ -272,7 +272,7 @@ export function registerSmartCommands(def, h) {
   def('AI', 'memorychat', 'Chat with AI that remembers your conversation', 'memorychat <message>', async ctx => {
     if (!txt(ctx)) return usage(ctx, 'memorychat my name is Amina');
     const all = memoryAll(ctx);
-    const key = userPart(ctx.sender);
+    const key = `${ctx.session?.id || 'local'}:${userPart(ctx.sender)}`;
     const history = Array.isArray(all[key]) ? all[key] : [];
     const context = history.slice(-10).map(m => `${m.role === 'user' ? 'User' : 'AI'}: ${m.text}`).join('\n');
     const answer = await askGroq(ctx,
@@ -286,7 +286,7 @@ export function registerSmartCommands(def, h) {
   });
   def('AI', 'aimemory', 'Show or clear what AI remembers about you', 'aimemory show|forget', async ctx => {
     const all = memoryAll(ctx);
-    const key = userPart(ctx.sender);
+    const key = `${ctx.session?.id || 'local'}:${userPart(ctx.sender)}`;
     const action = (ctx.args[0] || 'show').toLowerCase();
     if (action === 'forget' || action === 'clear') {
       delete all[key];
@@ -569,7 +569,7 @@ ${tiles.join('')}
     const p = prefixOf(ctx);
     const inGroupNow = isGroup(ctx);
     const status = name => (inGroupNow
-      ? (groupToggle(ctx.settings, name, ctx.jid) ? 'ON' : 'OFF') : 'group only');
+      ? (groupToggle(ctx.settings, name, ctx.jid, ctx.session?.id) ? 'ON' : 'OFF') : 'group only');
     const rows = [
       `𖣘 ➤ *Anti-bug:* ${status('antibug')} (ON by default)`,
       `𖣘 ➤ ${p}antibug on|off — delete bug/crash payloads, kick sender`,
@@ -605,7 +605,7 @@ ${tiles.join('')}
       ...rows,
       '',
       `𖣘 ➤ ${p}pay <days> — any days, e.g. ${p}pay 14`,
-      '𖣘 ➤ Payment: HarakaPay prompt to your Tanzania number',
+      '𖣘 ➤ Pay: USSD prompt to your Tanzania number',
       `𖣘 ➤ Website: ${setting(ctx, 'siteDomain', 'xbot.lupinverse.site')}`,
     ]));
   }, ['bundleshop', 'botshop']);
@@ -616,7 +616,7 @@ ${tiles.join('')}
     const parsed = parseBirthday(txt(ctx));
     if (!parsed) return usage(ctx, 'addbirthday Amina 14/02');
     const all = birthdaysAll(ctx);
-    const mine = all.filter(b => b.jid === ctx.jid);
+    const mine = all.filter(b => b.jid === ctx.jid && (!ctx.session?.id || b.session_id === ctx.session.id));
     if (mine.length >= 50) return fail(ctx, 'Too many birthdays in this chat (max 50).');
     if (mine.some(b => b.name.toLowerCase() === parsed.name.toLowerCase())) {
       return fail(ctx, `${parsed.name} is already saved. Remove first: ${prefixOf(ctx)}delbirthday ${parsed.name}`);
@@ -627,7 +627,7 @@ ${tiles.join('')}
     return reply(ctx, `🎂 Saved: *${parsed.name}* — ${String(parsed.day).padStart(2, '0')}/${String(parsed.month).padStart(2, '0')}. I will remind this chat on the day.`);
   });
   def('General', 'birthdays', 'List saved birthdays in this chat', 'birthdays', ctx => {
-    const mine = birthdaysAll(ctx).filter(b => b.jid === ctx.jid)
+    const mine = birthdaysAll(ctx).filter(b => b.jid === ctx.jid && (!ctx.session?.id || b.session_id === ctx.session.id))
       .sort((a, b) => a.month - b.month || a.day - b.day);
     if (!mine.length) return reply(ctx, `No birthdays saved. Add one: ${prefixOf(ctx)}addbirthday Amina 14/02`);
     const now = new Date();
@@ -644,7 +644,7 @@ ${tiles.join('')}
   def('General', 'delbirthday', 'Remove a saved birthday', 'delbirthday <name>', async ctx => {
     if (!txt(ctx)) return usage(ctx, 'delbirthday Amina');
     const all = birthdaysAll(ctx);
-    const next = all.filter(b => !(b.jid === ctx.jid && b.name.toLowerCase() === txt(ctx).toLowerCase()));
+    const next = all.filter(b => !(b.jid === ctx.jid && (!ctx.session?.id || b.session_id === ctx.session.id) && b.name.toLowerCase() === txt(ctx).toLowerCase()));
     if (next.length === all.length) return fail(ctx, `No birthday saved for ${txt(ctx)} in this chat.`);
     await saveSetting(ctx, 'birthdays', next);
     return reply(ctx, `✅ Birthday removed: ${txt(ctx)}`);
@@ -711,7 +711,7 @@ ${tiles.join('')}
   });
   def('Automation', 'channelposts', 'List scheduled channel posts (owner)', 'channelposts', async ctx => {
     if (!(await requireOwner(ctx))) return;
-    const jobs = channelJobs(ctx).sort((a, b) => a.at - b.at);
+    const jobs = channelJobs(ctx).filter(j => !ctx.session?.id || j.session_id === ctx.session.id).sort((a, b) => a.at - b.at);
     if (!jobs.length) return reply(ctx, `No scheduled channel posts. Add one: ${prefixOf(ctx)}channelschedule 18:30 <text>`);
     const rows = jobs.map(j => `𖣘 ➤ ${new Date(j.at).toLocaleString('en-GB', { timeZone: setting(ctx, 'timezone') })}\n     ${j.text.slice(0, 80)}\n     ${j.id}`);
     return reply(ctx, treeBox('📢 CHANNEL POSTS', rows));
@@ -721,7 +721,7 @@ ${tiles.join('')}
     const id = (ctx.args[0] || '').trim();
     if (!id) return usage(ctx, 'cancelchannelpost <id>');
     const jobs = channelJobs(ctx);
-    const next = jobs.filter(j => j.id !== id);
+    const next = jobs.filter(j => !(j.id === id && (!ctx.session?.id || j.session_id === ctx.session.id)));
     if (next.length === jobs.length) return fail(ctx, 'No scheduled channel post with that ID.');
     await saveSetting(ctx, 'channel_posts', next);
     return reply(ctx, '✅ Channel post cancelled.');

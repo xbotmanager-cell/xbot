@@ -87,8 +87,8 @@ test('menu uses rounded box, bot name and categories; allmenu lists commands', a
   const sock = mockSock();
   assert.equal(await handleCommand(makeCtx('.menu', { sock })), true);
   const menu = lastText(sock);
-  assert.match(menu, /╭─「 INFO BOT 」/);
-  assert.match(menu, /╰─/);
+  assert.match(menu, /╭┈〔 \*INFO BOT\* 〕/);
+  assert.match(menu, /╰┄┄┄┄┄┄┄┄┄┄┄┄┄〩/);
   assert.match(menu, /\*OWNER:\* MICKNELLA/);
   assert.match(menu, /\*VERSION:\*/);
   assert.match(menu, new RegExp(`\\*COMMANDS:\\* ${countCommands()}`));
@@ -97,7 +97,7 @@ test('menu uses rounded box, bot name and categories; allmenu lists commands', a
   assert.match(menu, /\*DATE:\* \d{2}\/\d{2}\/\d{4}/);
   assert.match(menu, /\*UPTIME:\*/);
   assert.match(menu, /\*RUNTIME:\* v\d+/);
-  assert.match(menu, /GROUP/);
+  assert.match(menu, /Group/);
   assert.doesNotMatch(menu, /Follow our channel/);
   assert.doesNotMatch(menu, /whatsapp\.com\/channel/);
   // Buttons ON (makeCtx default): ONE list message only — no plain
@@ -482,15 +482,15 @@ test('Fun and Games are separate categories with correct counts, vertical menus'
   assert.ok(!fun.some(c => games.includes(c)), 'no overlap');
   const ctx = { settings: {}, prefix: '.' };
   const main = mainMenu(ctx);
-  assert.match(main, /\*FUN\* — 47/);
-  assert.match(main, /\*GAMES\* — 29/);
-  assert.match(main, /\.menu fun/);
-  assert.match(main, /\.menu games/);
+  assert.match(main, /\.funmenu — .* Fun \(47\)/);
+  assert.match(main, /\.gamesmenu — .* Games \(29\)/);
+  assert.match(main, /\.funmenu/);
+  assert.match(main, /\.gamesmenu/);
   for (const [cat, list] of [['Fun', fun], ['Games', games]]) {
     const menu = categoryMenu(ctx, cat);
-    const lines = menu.split('\n').filter(l => l.includes('𖣘 ➤ .'));
+    const lines = menu.split('\n').filter(l => l.includes('┃𖤍│➣ .'));
     assert.equal(lines.length, list.length, `${cat} one command per line`);
-    for (const line of lines) assert.equal((line.match(/𖣘 ➤ \./g) || []).length, 1, 'vertical, never horizontal');
+    for (const line of lines) assert.equal((line.match(/┃𖤍│➣ \./g) || []).length, 1, 'vertical, never horizontal');
   }
   const rows = menuListContent(ctx).list.sections[0].rows;
   assert.ok(rows.some(r => r.title.includes('Fun') && r.description === '47 commands'));

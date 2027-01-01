@@ -100,7 +100,7 @@ ${lines.map((l, i) => `<text x="${w / 2}" y="${startY + 160 + i * 84}" font-fami
   ];
   const rpgAll = ctx => ({ ...(setting(ctx, 'rpgProfiles', {}) || {}) });
   const rpgMe = (ctx, all) => {
-    const key = userPart(ctx.sender);
+    const key = `${ctx.session?.id || 'local'}:${userPart(ctx.sender)}`;
     all[key] = all[key] || {
       name: key, level: 1, xp: 0, gold: 200, bank: 0, hp: 100, maxHp: 100,
       inventory: [], guild: null, pet: null, lastDaily: 0, lastWork: 0, quest: null, wins: 0, losses: 0,
@@ -231,17 +231,17 @@ ${lines.map((l, i) => `<text x="${w / 2}" y="${startY + 160 + i * 84}" font-fami
     if (!target || !Number.isInteger(n) || n <= 0) return usage(ctx, 'transfergold @user <amount>');
     const all = rpgAll(ctx); const p = rpgMe(ctx, all);
     if (p.gold < n) return fail(ctx, `You have only ${p.gold} gold.`);
-    const otherKey = userPart(target);
-    all[otherKey] = all[otherKey] || { name: otherKey, level: 1, xp: 0, gold: 200, bank: 0, hp: 100, maxHp: 100, inventory: [], guild: null, pet: null, lastDaily: 0, wins: 0, losses: 0 };
+    const otherKey = `${ctx.session?.id || 'local'}:${userPart(target)}`;
+    all[otherKey] = all[otherKey] || { name: userPart(target), level: 1, xp: 0, gold: 200, bank: 0, hp: 100, maxHp: 100, inventory: [], guild: null, pet: null, lastDaily: 0, wins: 0, losses: 0 };
     p.gold -= n; all[otherKey].gold += n;
     await rpgSave(ctx, all);
-    return reply(ctx, `✅ Sent ${n} gold to @${otherKey}.`, { mentions: [target] });
+    return reply(ctx, `✅ Sent ${n} gold to @${userPart(target)}.`, { mentions: [target] });
   });
   def('RPG', 'rob', 'Try to rob another player (risky)', 'rob @user', async ctx => {
     const [target] = targetsOf(ctx);
     if (!target) return usage(ctx, 'rob @user');
     const all = rpgAll(ctx); const p = rpgMe(ctx, all);
-    const other = all[userPart(target)];
+    const other = all[`${ctx.session?.id || 'local'}:${userPart(target)}`];
     if (!other || other.gold < 50) return fail(ctx, 'That player has too little gold to rob.');
     if (Math.random() < 0.45) {
       const stolen = Math.min(other.gold, randInt(30, 200));
@@ -306,7 +306,7 @@ ${lines.map((l, i) => `<text x="${w / 2}" y="${startY + 160 + i * 84}" font-fami
     const [target] = targetsOf(ctx);
     if (!target) return usage(ctx, 'duelrpg @user');
     const all = rpgAll(ctx); const p = rpgMe(ctx, all);
-    const other = all[userPart(target)];
+    const other = all[`${ctx.session?.id || 'local'}:${userPart(target)}`];
     if (!other) return fail(ctx, 'That player has no RPG profile yet.');
     const myPower = p.level * 10 + randInt(0, 60);
     const theirPower = other.level * 10 + randInt(0, 60);

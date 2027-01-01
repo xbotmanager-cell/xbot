@@ -174,7 +174,7 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
   async function confirmPayment(payment) {
     if (payment.status === 'paid') return payment;
     if (!cfg.harakaKey) return payment;
-    const st = await pay.status(payment.id).catch(() => ({ paid: false }));
+    const st = await pay.status(payment.provider_ref || payment.id).catch(() => ({ paid: false }));
     if (!st.paid) return payment;
     const bundle = store.settings.bundles.find(b => b.id === payment.bundle_id);
     const account = await store.accountById(payment.account_id);
@@ -333,7 +333,7 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
         if (method === 'pairing' && !phone) return json(res, 400, { error: INVALID_PHONE_MSG, pairing_error: INVALID_PHONE_MSG, status: 'failed' });
         const a = await store.accountById(accountId || '');
         if (!a) return json(res, 404, { error: 'Akaunti haikupatikana' });
-        if (!store.isActive(a)) return json(res, 402, { error: 'Muda wa trial au kifurushi umeisha. Lipia kifurushi kuendelea.' });
+        if (!store.isActive(a, phone)) return json(res, 402, { error: 'Muda wa trial au kifurushi umeisha. Lipia kifurushi kuendelea.' });
         // One free trial per number ever: used + expired + unpaid = must pay.
         if (phone) {
           const canPair = await store.canPairNumber?.(a, phone).catch(() => ({ ok: true })) ?? { ok: true };
@@ -348,7 +348,7 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
         const active = existing.filter(x => x.status === 'connected'
           || (['pairing', 'connecting'].includes(x.status)
             && Date.now() - Date.parse(x.updated_at || x.created_at || 0) < 10 * 60 * 1000));
-        if (active.length >= store.allowedNumbers(a)) {
+        if (active.length >= store.allowedNumbers(a, phone)) {
           return json(res, 402, { error: 'Umefikia kikomo cha namba zinazoruhusiwa. Lipia kifurushi kikubwa kuongeza namba.', premium: true });
         }
         for (const stale of existing.filter(x => !active.includes(x))) {
@@ -481,7 +481,7 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
         });
       }
 
-      // ---------- Payments & Receipts (HarakaPay Tanzania) ----------
+      // ---------- Payments & Receipts (Tanzania) ----------
       if (p === '/api/payments' && req.method === 'GET') {
         const accountId = url.searchParams.get('account_id') || url.searchParams.get('accountId') || '';
         const a = await store.accountById(accountId);
@@ -534,7 +534,7 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
         await store.db.insert('xbot_payments', payment);
         let out;
         try {
-          out = await pay.collect({ phone: payment.phone, amount, orderId: payment.id });
+          out = await pay.collect({ phone: payment.phone, amount, description: `XBOT ${bundle.label || bundleId} bundle`, webhookUrl: `https://${store.settings.site_domain || 'xbot.lupinverse.site'}/api/pay/webhook` });
         } catch (err) {
           await store.db.update('xbot_payments', `?id=eq.${encodeURIComponent(payment.id)}`, { status: 'failed' }).catch(() => {});
           await store.addNotification?.(a.id, {
@@ -544,19 +544,20 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
           }).catch(() => {});
           throw err;
         }
-        const providerRef = out?.reference || out?.transaction_id || out?.order_id || null;
+        const providerRef = out?.order_id || out?.reference || out?.transaction_id || null;
         if (providerRef) {
           await store.db.update('xbot_payments', `?id=eq.${encodeURIComponent(payment.id)}`, { provider_ref: String(providerRef) });
           payment.provider_ref = String(providerRef);
         }
-        return json(res, 200, { payment, message: 'Ombi limetumwa. Angalia simu yako, thibitisha malipo kwa PIN.', provider: out });
+        return json(res, 200, { payment, message: 'Ombi limetumwa. Angalia simu yako, thibitisha malipo kwa PIN.' });
       }
 
       if (p === '/api/pay/webhook' && req.method === 'POST') {
         const b = await readBody(req);
         const oid = String(b.order_id || b.orderId || '').trim();
         if (!oid) return json(res, 200, { ok: true });
-        const rows = await store.db.select('xbot_payments', `?select=*&id=eq.${encodeURIComponent(oid)}`);
+        let rows = await store.db.select('xbot_payments', `?select=*&provider_ref=eq.${encodeURIComponent(oid)}`);
+        if (!rows?.[0]) rows = await store.db.select('xbot_payments', `?select=*&id=eq.${encodeURIComponent(oid)}`);
         if (rows?.[0]) await confirmPayment(rows[0]);
         return json(res, 200, { ok: true });
       }

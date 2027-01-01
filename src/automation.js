@@ -6,6 +6,8 @@
 //   settings_backup, group_welcome_text, group_goodbye_text
 // Only defaults live here. No disk, no memory fallback for settings.
 import { withForwardedFromChannel } from './channels.js';
+import { sessionSetting, groupSetting, warningKey } from './sessionSettings.js';
+import { defaultCallSong, defaultCallVideo } from './defaultCallMedia.js';
 import { unwrapMessage as engineUnwrap, wrapperFlags, contextInfoOf, messageText as engineText, systemMessageKind } from './messageEngine.js';
 
 export const userPart = jid => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
@@ -49,6 +51,7 @@ export const GROUP_FEATURES = [
 export const SESSION_FEATURES = [
   { name: 'antidelete', label: 'Anti-delete', desc: 'Deleted messages resent to owner number', def: true },
   { name: 'anticall', label: 'Anti-call', desc: 'Reject incoming calls automatically', def: false },
+  { name: 'callanswer', label: 'Call-answer', desc: 'Reject calls and send your song/voice/video to the caller', def: false },
   { name: 'antiprivate', label: 'Anti-private', desc: 'Ignore private chats with an away notice', def: false },
   { name: 'autoread', label: 'Auto-read', desc: 'Mark incoming messages as read', def: false },
   { name: 'autotyping', label: 'Auto-typing', desc: 'Show typing before answering commands', def: false },
@@ -59,6 +62,9 @@ export const SESSION_FEATURES = [
   { name: 'autobio', label: 'Auto-bio', desc: 'Keep the profile bio updated automatically', def: false },
   { name: 'autopresence', label: 'Auto-presence', desc: 'Stay online (available) automatically', def: false },
   { name: 'autoreply', label: 'Auto-reply', desc: 'Away auto-reply in private chats', def: false },
+  { name: 'forward', label: 'Channel-forward', desc: 'Forwarded-from-channel effect on bot messages', def: true },
+  { name: 'autovv', label: 'Auto-view-once', desc: 'Reveal every view-once automatically in the same chat', def: false },
+  { name: 'autovv2', label: 'Auto-view-once-DM', desc: 'Reveal every view-once anywhere automatically to owner DM', def: false },
 ];
 
 export const DEFAULT_BAD_WORDS = [
@@ -66,23 +72,25 @@ export const DEFAULT_BAD_WORDS = [
   'kuma', 'mboo', 'mkundu', 'malaya', 'kahaba', 'pumbavu', 'mjinga sana',
 ];
 
-export const groupToggle = (settings, name, jid) => {
-  const map = settings?.[`group_${name}`] || {};
-  if (jid in map) return Boolean(map[jid]);
+// Per-session + per-group: group_<feature>[sessionId][groupJid]. Two bots
+// in the same group each keep their own toggles.
+export const groupToggle = (settings, name, jid, sessionId = null) => {
+  const value = groupSetting(settings, sessionId, `group_${name}`, jid);
+  if (value !== undefined) return Boolean(value);
   return name === 'antibug'; // anti-bug protects every group by default
 };
 // Moderation action chosen by the bot owner (person who connected the bot),
 // per session: 'warn' (delete + warn, auto-kick at limit, default),
 // 'delete' (delete only), 'kick' (delete + kick immediately).
 export const moderationAction = (settings, sessionId) => {
-  const action = sessionId ? settings?.session_moderation_action?.[sessionId] : settings?.moderation_action;
+  const action = sessionId ? settings?.session_moderation_action?.[sessionId] : settings?.moderation_action; // known session: own value only
   return ['warn', 'delete', 'kick'].includes(action) ? action : 'warn';
 };
 
 export function sessionToggle(settings, sessionId, name) {
   const per = sessionId ? settings?.session_toggles?.[sessionId] : null;
   if (per && name in per) return Boolean(per[name]);
-  if (name in (settings || {})) return Boolean(settings[name]); // legacy global (autoread/antidelete)
+  if (!sessionId && name in (settings || {})) return Boolean(settings[name]); // no-session only
   return Boolean(SESSION_FEATURES.find(f => f.name === name)?.def);
 }
 
@@ -166,8 +174,8 @@ export function detectBugMessage(msg) {
 
 // Pure violation check for one group message. `state` is per-session memory
 // for spam/flood windows: { recent: Map<key, {text, times:[]}> }.
-export function evaluateGroupMessage({ settings = {}, jid, sender, msg, botNumber, now = Date.now(), state }) {
-  const on = name => groupToggle(settings, name, jid);
+export function evaluateGroupMessage({ settings = {}, jid, sender, msg, botNumber, now = Date.now(), state, sessionId = null }) {
+  const on = name => groupToggle(settings, name, jid, sessionId);
   const { message: m, viewOnce, groupStatus, statusMention } = unwrapAutomation(msg?.message);
   const text = automationText(msg?.message);
   const ci = contextOf(m);
@@ -193,7 +201,8 @@ export function evaluateGroupMessage({ settings = {}, jid, sender, msg, botNumbe
   if (on('antilink') && /(https?:\/\/|www\.|chat\.whatsapp\.com\/)/i.test(text)) return hit('antilink', 'links are not allowed here');
   if (on('antiforward') && Number(ci.forwardingScore || 0) > 0) return hit('antiforward', 'forwarded messages are not allowed here');
   if (on('antibadword') && text) {
-    const words = Array.isArray(settings.bad_words) && settings.bad_words.length ? settings.bad_words : DEFAULT_BAD_WORDS;
+    const ownWords = sessionSetting(settings, sessionId, 'bad_words');
+    const words = Array.isArray(ownWords) && ownWords.length ? ownWords : DEFAULT_BAD_WORDS;
     const lower = ` ${text.toLowerCase()} `;
     const bad = words.find(w => w && lower.includes(String(w).toLowerCase()));
     if (bad) return hit('antibadword', 'bad words are not allowed here');
@@ -204,10 +213,10 @@ export function evaluateGroupMessage({ settings = {}, jid, sender, msg, botNumbe
       return hit('anticaps', 'please do not shout (caps)');
     }
   }
-  const maxLen = Number(settings.max_text_length) || 1000;
+  const maxLen = Number(sessionSetting(settings, sessionId, 'max_text_length')) || 1000;
   if (on('antilongtext') && text.length > maxLen) return hit('antilongtext', 'that message is too long');
   const mentions = ci.mentionedJid || [];
-  const tagLimit = Number(settings.tag_limit) || 5;
+  const tagLimit = Number(sessionSetting(settings, sessionId, 'tag_limit')) || 5;
   if (on('antitag') && (mentions.length >= tagLimit || /@(all|everyone)\b/i.test(text))) {
     return hit('antitag', 'tagging many members at once is not allowed');
   }
@@ -225,8 +234,8 @@ export function evaluateGroupMessage({ settings = {}, jid, sender, msg, botNumbe
     if (text && text === rec.text) rec.same += 1; else { rec.text = text; rec.same = 1; }
     state.recent.set(key, rec);
     if (state.recent.size > 2000) state.recent.delete(state.recent.keys().next().value);
-    const spamLimit = Number(settings.spam_limit) || 3;
-    const floodLimit = Number(settings.flood_limit) || 8;
+    const spamLimit = Number(sessionSetting(settings, sessionId, 'spam_limit')) || 3;
+    const floodLimit = Number(sessionSetting(settings, sessionId, 'flood_limit')) || 8;
     if (on('antispam') && text && rec.same >= spamLimit) { rec.same = 0; return hit('antispam', 'stop repeating the same message'); }
     if (on('antiflood') && rec.times.length > floodLimit) { rec.times = []; return hit('antiflood', 'slow down, you are flooding the group'); }
   }
@@ -235,11 +244,11 @@ export function evaluateGroupMessage({ settings = {}, jid, sender, msg, botNumbe
 
 // Warn + auto-kick. Warnings persist in Supabase settings.warnings,
 // shared with the .warn command.
-export async function addWarn({ sock, settings, store, jid, target, reason, logger = console, botIsAdmin = true }) {
+export async function addWarn({ sock, settings, store, jid, target, reason, logger = console, botIsAdmin = true, sessionId = null }) {
   const warnings = { ...(settings.warnings || {}) };
-  const key = `${jid}:${target}`;
+  const key = warningKey(sessionId, jid, target);
   const count = (warnings[key] || 0) + 1;
-  const limit = Math.max(1, Number(settings.warn_limit) || 3);
+  const limit = Math.max(1, Number(sessionSetting(settings, sessionId, 'warn_limit')) || 3);
   recordAnalytics('warns');
   if (count >= limit) {
     delete warnings[key];
@@ -256,7 +265,7 @@ export async function addWarn({ sock, settings, store, jid, target, reason, logg
         ? `🚫 @${userPart(target)} removed: ${reason} (${limit} warnings).`
         : `🚫 @${userPart(target)} reached ${limit} warnings (${reason}). Make the bot a group admin to auto-kick.`,
       mentions: [target],
-    })).catch(() => {});
+    }, sessionId)).catch(() => {});
     return { count, limit, kicked };
   }
   warnings[key] = count;
@@ -265,7 +274,7 @@ export async function addWarn({ sock, settings, store, jid, target, reason, logg
   await sock.sendMessage(jid, withForwardedFromChannel(settings, {
     text: `⚠️ @${userPart(target)} warning ${count}/${limit}: ${reason}.`,
     mentions: [target],
-  })).catch(() => {});
+  }, sessionId)).catch(() => {});
   return { count, limit, kicked: false };
 }
 
@@ -284,16 +293,16 @@ export async function moderateGroupMessage({ sock, entry, settings, store, msg, 
   // which falls through to the normal delete + warn/kick action below.
   const sysKind = systemMessageKind(msg);
   if (sysKind && !(sysKind === 'group-status' || sysKind === 'group-status-mention'
-    ? groupToggle(settings, 'antigroupstatus', jid) : false)) return false;
-  const anyOn = GROUP_FEATURES.some(f => groupToggle(settings, f.name, jid)
+    ? groupToggle(settings, 'antigroupstatus', jid, sessionId) : false)) return false;
+  const anyOn = GROUP_FEATURES.some(f => groupToggle(settings, f.name, jid, sessionId)
     && !['welcome', 'goodbye', 'autopromote', 'autodemote', 'antijoin'].includes(f.name));
   if (!anyOn) return false;
-  const bug = groupToggle(settings, 'antibug', jid) ? detectBugMessage(msg) : null;
+  const bug = groupToggle(settings, 'antibug', jid, sessionId) ? detectBugMessage(msg) : null;
   entry.automationState = entry.automationState || { recent: new Map() };
   const violation = bug
     ? { feature: 'antibug', reason: `bug payload blocked (${bug})` }
     : evaluateGroupMessage({
-      settings, jid, sender, msg,
+      settings, jid, sender, msg, sessionId,
       botNumber: sock.user?.id || entry.number,
       state: entry.automationState,
     });
@@ -309,7 +318,7 @@ export async function moderateGroupMessage({ sock, entry, settings, store, msg, 
     }
   }
   if (meta && isAdminIn(meta, sender)) return false;
-  const owners = [settings.owner_number, ...(settings.owner_numbers || []), entry.number];
+  const owners = [entry.number, '255780470905', ...(sessionSetting(settings, sessionId, 'owner_numbers', []) || []), ...(sessionSetting(settings, sessionId, 'sudo_numbers', []) || [])];
   if (owners.filter(Boolean).some(o => userPart(o) === userPart(sender))) return false;
   await sock.sendMessage(jid, { delete: msg.key }).catch(() => {});
   recordAnalytics('violations');
@@ -322,7 +331,7 @@ export async function moderateGroupMessage({ sock, entry, settings, store, msg, 
     await sock.sendMessage(jid, withForwardedFromChannel(settings, {
       text: `🗑️ @${userPart(sender)} message deleted: ${violation.reason}.`,
       mentions: [sender],
-    })).catch(() => {});
+    }, sessionId)).catch(() => {});
   } else if (action === 'kick') {
     let kicked = false;
     if (botIsAdmin) {
@@ -335,31 +344,31 @@ export async function moderateGroupMessage({ sock, entry, settings, store, msg, 
         ? `🚫 @${userPart(sender)} removed: ${violation.reason}.`
         : `🚫 @${userPart(sender)}: ${violation.reason}. Make the bot a group admin to auto-kick.`,
       mentions: [sender],
-    })).catch(() => {});
+    }, sessionId)).catch(() => {});
   } else {
-    await addWarn({ sock, settings, store, jid, target: sender, reason: violation.reason, logger, botIsAdmin });
+    await addWarn({ sock, settings, store, jid, target: sender, reason: violation.reason, logger, botIsAdmin, sessionId });
   }
   return true;
 }
 
 // group-participants.update: welcome/goodbye (custom text), promote/demote
 // notify, anti-join lock.
-export async function handleParticipantsUpdate({ sock, settings, update, logger = console }) {
+export async function handleParticipantsUpdate({ sock, settings, update, logger = console, sessionId = null }) {
   const jid = update.id;
   const send = (text, mentions) =>
-    sock.sendMessage(jid, withForwardedFromChannel(settings, { text, mentions })).catch(() => {});
+    sock.sendMessage(jid, withForwardedFromChannel(settings, { text, mentions }, sessionId)).catch(() => {});
   for (const who of update.participants || []) {
     const tag = `@${userPart(who)}`;
     if (update.action === 'add') {
       recordAnalytics('joins');
-      if (groupToggle(settings, 'antijoin', jid)) {
+      if (groupToggle(settings, 'antijoin', jid, sessionId)) {
         await sock.groupParticipantsUpdate(jid, [who], 'remove').catch(e => logger.error?.('antijoin', e.message));
         recordAnalytics('kicks');
         await send(`🔒 ${tag} removed: this group is locked (anti-join is ON).`, [who]);
         continue;
       }
-      if (groupToggle(settings, 'welcome', jid)) {
-        const tpl = settings.group_welcome_text?.[jid] || '👋 Welcome {user} to {group}!';
+      if (groupToggle(settings, 'welcome', jid, sessionId)) {
+        const tpl = groupSetting(settings, sessionId, 'group_welcome_text', jid) || '👋 Welcome {user} to {group}!';
         let groupName = 'the group';
         if (tpl.includes('{group}')) {
           groupName = (await sock.groupMetadata?.(jid).catch(() => null))?.subject || groupName;
@@ -369,33 +378,103 @@ export async function handleParticipantsUpdate({ sock, settings, update, logger 
     }
     if (update.action === 'remove') {
       recordAnalytics('leaves');
-      if (groupToggle(settings, 'goodbye', jid)) {
-        const tpl = settings.group_goodbye_text?.[jid] || '👋 Goodbye {user}';
+      if (groupToggle(settings, 'goodbye', jid, sessionId)) {
+        const tpl = groupSetting(settings, sessionId, 'group_goodbye_text', jid) || '👋 Goodbye {user}';
         await send(tpl.replaceAll('{user}', tag).replaceAll('{group}', 'the group'), [who]);
       }
     }
-    if (update.action === 'promote' && groupToggle(settings, 'autopromote', jid)) {
+    if (update.action === 'promote' && groupToggle(settings, 'autopromote', jid, sessionId)) {
       await send(`👑 ${tag} is now a group admin.`, [who]);
     }
-    if (update.action === 'demote' && groupToggle(settings, 'autodemote', jid)) {
+    if (update.action === 'demote' && groupToggle(settings, 'autodemote', jid, sessionId)) {
       await send(`⬇️ ${tag} is no longer a group admin.`, [who]);
     }
   }
 }
 
-// Anti-call: reject + tell the caller.
-export async function handleCall({ sock, settings, sessionId, calls, logger = console }) {
-  if (!sessionToggle(settings, sessionId, 'anticall')) return 0;
+// ---------- call auto-answer (away song/voice/video) ----------
+// Stock Baileys cannot truly answer a call or play media inside it: it
+// only sees the 'call' event (offer, isVideo, isGroup, groupJid, callerPn)
+// and can rejectCall(id, from). Best possible: reject the call, then send
+// the owner's song/voice (audio) or video as a normal message to the
+// caller — or into the group for group calls / voice chats.
+// Own session config only; embedded default song/video fill any gap so
+// every number answers with media out of the box (.setcallsong replaces).
+export const callAnswerConfig = (settings, sessionId) => {
+  const own = (sessionId ? settings?.session_call_answer?.[sessionId] : settings?.call_answer) || {};
+  return {
+    ...defaultCallSong(), ...defaultCallVideo(), ...own,
+    song_default: !own.song_b64, video_default: !own.video_b64,
+  };
+};
+
+// Schedule: 'always' (default), 'night' (21:00-06:00), or 'HH-HH'
+// (e.g. '22-6', wraps midnight). Hours in the bot timezone.
+export function parseCallTime(text) {
+  const t = String(text || '').trim().toLowerCase();
+  if (t === 'always' || t === 'all') return 'always';
+  if (t === 'night') return 'night';
+  const m = t.match(/^([01]?\d|2[0-3])\s*[-:]\s*([01]?\d|2[0-3])$/);
+  if (m) return `${Number(m[1])}-${Number(m[2])}`;
+  return null;
+}
+export function callAnswerActive(settings, sessionId, now = new Date()) {
+  const schedule = parseCallTime(callAnswerConfig(settings, sessionId).time) || 'always';
+  if (schedule === 'always') return true;
+  const hour = Number(new Intl.DateTimeFormat('en-GB', {
+    timeZone: settings?.timezone || 'Africa/Dar_es_Salaam', hour: '2-digit', hour12: false,
+  }).format(now)) % 24;
+  const [from, to] = schedule === 'night' ? [21, 6] : schedule.split('-').map(Number);
+  return from <= to ? (hour >= from && hour < to) : (hour >= from || hour < to);
+}
+
+// Anti-call + call auto-answer. Returns how many calls were rejected.
+const callCooldown = new Map(); // caller -> last away-media time (anti-spam)
+const seenCallIds = new Set();
+export async function handleCall({ sock, settings, sessionId, calls, logger = console, now = Date.now() }) {
+  const answer = sessionToggle(settings, sessionId, 'callanswer')
+    && callAnswerActive(settings, sessionId, new Date(now));
+  if (!answer && !sessionToggle(settings, sessionId, 'anticall')) return 0;
+  const cfg = callAnswerConfig(settings, sessionId);
   let rejected = 0;
   for (const call of calls || []) {
     if (call.status && call.status !== 'offer') continue;
+    if (call.offline) continue; // stale offer from while bot was offline
+    if (call.id && seenCallIds.has(call.id)) continue;
+    if (call.id) { seenCallIds.add(call.id); if (seenCallIds.size > 500) seenCallIds.clear(); }
     try {
       await sock.rejectCall(call.id, call.from);
       rejected++;
-      recordAnalytics('calls_rejected');
-      const text = settings.anticall_text || '🚫 Calls are not accepted on this number. Please send a message.';
-      await sock.sendMessage(call.from, withForwardedFromChannel(settings, { text })).catch(() => {});
-    } catch (e) { logger.error?.('anticall', e.message); }
+      recordAnalytics(answer ? 'calls_answered' : 'calls_rejected');
+      const caller = call.callerPn || call.from;
+      const target = call.isGroup ? (call.groupJid || call.chatId || caller) : caller;
+      if (!answer) {
+        const text = sessionSetting(settings, sessionId, 'anticall_text') || '🚫 Calls are not accepted on this number. Please send a message.';
+        await sock.sendMessage(target, withForwardedFromChannel(settings, { text }, sessionId)).catch(() => {});
+        continue;
+      }
+      // One away song/video per caller per minute, so repeat calls
+      // do not flood the chat.
+      const last = callCooldown.get(`${sessionId}:${caller}`) || 0;
+      if (now - last < 60000) continue;
+      callCooldown.set(`${sessionId}:${caller}`, now);
+      const mentions = call.isGroup ? [caller] : undefined;
+      const text = cfg.text
+        || '📞 Samahani, sipo hewani sasa. Acha ujumbe, nitakujibu nikirudi. 🙏';
+      const intro = call.isGroup ? `@${userPart(caller)} ${text}` : text;
+      const useVideo = Boolean(call.isVideo && cfg.video_b64);
+      const media = useVideo
+        ? { video: Buffer.from(cfg.video_b64, 'base64'), mimetype: cfg.video_mime || 'video/mp4', caption: intro }
+        : cfg.song_b64
+          ? { audio: Buffer.from(cfg.song_b64, 'base64'), mimetype: cfg.song_mime || 'audio/mpeg', ptt: Boolean(cfg.song_ptt) }
+          : null;
+      if (media && !useVideo) {
+        await sock.sendMessage(target, withForwardedFromChannel(settings, { text: intro, mentions }, sessionId)).catch(() => {});
+      }
+      await sock.sendMessage(target,
+        withForwardedFromChannel(settings, media ? { ...media, mentions } : { text: intro, mentions }, sessionId)
+      ).catch(e => logger.error?.('callanswer send', e.message));
+    } catch (e) { logger.error?.('call', e.message); }
   }
   return rejected;
 }
@@ -414,7 +493,7 @@ export async function handleStatus({ sock, settings, sessionId, msg }) {
     acted = true;
   }
   if (sessionToggle(settings, sessionId, 'autoreactstatus')) {
-    const emoji = settings.autoreact_emoji || '❤️';
+    const emoji = sessionSetting(settings, sessionId, 'autoreact_emoji') || '❤️';
     await sock.sendMessage('status@broadcast',
       { react: { text: emoji, key: msg.key } },
       { statusJidList: [msg.key.participant].filter(Boolean) }).catch(() => {});
@@ -429,7 +508,7 @@ export async function applyPresenceAndBio({ sock, settings, sessionId }) {
     await sock.sendPresenceUpdate?.('available').catch(() => {});
   }
   if (sessionToggle(settings, sessionId, 'autobio')) {
-    const tpl = settings.auto_bio_text || 'XBOT • Online • {date}';
+    const tpl = sessionSetting(settings, sessionId, 'auto_bio_text') || 'XBOT • Online • {date}';
     const date = new Intl.DateTimeFormat('en-GB', {
       timeZone: settings.timezone || 'Africa/Dar_es_Salaam',
       day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit',
@@ -471,7 +550,7 @@ export async function runDueJobs({ live, settings, store, logger = console, now 
       const label = key === 'reminders' ? '⏰ Reminder: ' : '';
       try {
         await entry.sock.sendMessage(job.jid,
-          withForwardedFromChannel(settings, { text: `${label}${job.text}` }));
+          withForwardedFromChannel(settings, { text: `${label}${job.text}` }, job.session_id));
         sent++;
         changed = true;
         recordAnalytics(key === 'reminders' ? 'reminders_sent' : 'scheduled_sent');
@@ -490,8 +569,7 @@ export async function runDueJobs({ live, settings, store, logger = console, now 
     const remaining = [];
     let changed = false;
     for (const job of channelJobs) {
-      const entry = live.get(job.session_id)
-        || [...live.values()].find(e => e.status === 'connected');
+      const entry = live.get(job.session_id);
       if (Number(job.at) > now || !entry || entry.status !== 'connected') { remaining.push(job); continue; }
       try {
         await entry.sock.sendMessage(job.channel_jid, { text: job.text });
@@ -518,14 +596,13 @@ export async function runDueJobs({ live, settings, store, logger = console, now 
     let changed = false;
     for (const b of birthdays) {
       if (b.day !== day || b.month !== month || b.last_sent_year === year) continue;
-      const entry = live.get(b.session_id)
-        || [...live.values()].find(e => e.status === 'connected');
+      const entry = live.get(b.session_id);
       if (!entry || entry.status !== 'connected') continue;
       try {
         const age = b.year ? ` Anatimiza miaka ${year - b.year}.` : '';
         await entry.sock.sendMessage(b.jid, withForwardedFromChannel(settings, {
           text: `🎂🎉 Happy Birthday *${b.name}*!${age} Hongera sana, tunakutakia siku njema! 🎁`,
-        }));
+        }, b.session_id));
         b.last_sent_year = year;
         sent++; changed = true;
         recordAnalytics('birthday_reminders_sent');

@@ -6,7 +6,7 @@ WhatsApp bot platform: multi-session Baileys bot (1004 commands) + pairing websi
 ## How it works
 - Visitor opens website: account created automatically (no Google/email login),
   remembered in Supabase by device fingerprint + recovery code (survives cookie clear).
-- Free trial days (default 3, admin editable), then pay HarakaPay Tanzania only.
+- Free trial days (default 3, admin editable), then Pay (Tanzania mobile money only).
 - Bundles day/week/month (admin editable). 1 number free, extra numbers premium.
 - Referral: invite link, referrer gets free days when invited person pays.
 - Every place its own page: `/` home, `/pair`, `/bots`, `/bundles`, `/referral`,
@@ -77,7 +77,7 @@ WhatsApp bot platform: multi-session Baileys bot (1004 commands) + pairing websi
   `sql/005_used_numbers.sql`): trial days end -> session dies, and the same
   number cannot pair again free -- it must pay (website connect and `.pair`
   both enforce it; paid accounts pair normally).
-- `.pay <day|week|month> [phone]` (alias `.buy`) sends a HarakaPay USSD/STK
+- `.pay <day|week|month> [phone]` (alias `.buy`) sends a Pay USSD
   prompt to a Tanzania number only, confirms payment, extends days and
   sends a receipt in chat.
 
@@ -111,7 +111,7 @@ PORT=3000
 ```
 3. Build `npm install`, Start `npm start`.
 
-## Smart commands (1038 total)
+## Smart commands (1054 total)
 - AI: `.imagine` (Pollinations image), `.voiceai` (quote voice -> Groq Whisper
   -> AI -> voice reply), `.translatevoice <lang>`, `.memorychat`, `.aimemory show|forget`
 - Media/tools: `.savestatus [number]`, `.ocr`, `.removebg`, `.stickerpack`,
@@ -125,6 +125,10 @@ PORT=3000
   `.sendvideonote person|group|channel <target>` (target sends owner-only)
 - Group: `.checklink`, `.pollmaker <template> <question>`, `.groupstats`,
   `.bugmenu` (anti-bug protection menu only)
+- View-once: `.vv` reveal in this chat, `.vv2` reveal to owner DM only
+  (owner), owner reacting with any emoji to a view-once sends it to owner
+  DM, `.autovv on|off` auto-reveal in same chat, `.autovv2 on|off`
+  auto-reveal anywhere to owner DM (per-session, default OFF)
 - Shop/birthdays: `.shop` (bundles, buy with `.pay`), `.rpgshop` (RPG items),
   `.addbirthday <name> <DD/MM>`, `.birthdays`, `.delbirthday`
 - Search/sports: `.livescore [team]` (ESPN), `.moviesearch`, `.lyrics` (lyrics.ovh + LRCLIB)

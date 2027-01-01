@@ -56,6 +56,10 @@ export const DEFAULT_SETTINGS = {
   antidelete: true,
   // Anti + auto automation (per-group/per-session toggles in Supabase)
   session_toggles: {},
+  session_settings: {}, // per-session prefix/buttons/mode/bans/limits/words/texts
+  session_branding: {},
+  session_call_answer: {},
+  session_moderation_action: {},
   warn_limit: 3,
   flood_limit: 8,
   spam_limit: 3,
