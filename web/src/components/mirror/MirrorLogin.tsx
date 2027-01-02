@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { Eye, Loader2, Lock, Moon, Sun } from 'lucide-react';
-import { Button, GlassCard } from '../ui/Glass';
+import { Loader2, Lock, Moon, Sun } from 'lucide-react';
+import { Button } from '../ui/Glass';
 import { maskPhoneNumber } from './phone';
-import { InstallButton } from './InstallButton';
+import { InstallPopup } from './InstallButton';
 
 export function MirrorHeader({ theme, onToggleTheme, right }: {
   theme: 'light' | 'dark';
@@ -13,7 +13,6 @@ export function MirrorHeader({ theme, onToggleTheme, right }: {
     <header className="flex h-16 shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--canvas)]/82 px-4 backdrop-blur-2xl sm:px-6">
       <img src="/icons/xmirror-192.png" alt="Xmirror" className="h-[30px] w-[30px] rounded-lg border border-[var(--border)] object-cover" />
       <span className="font-[family-name:var(--font-hand)] text-3xl leading-none text-[var(--ink)]">Xmirror</span>
-      <span className="hidden text-xs text-[var(--ink-muted)] sm:block">WhatsApp Mirror · encrypted</span>
       <div className="ml-auto flex items-center gap-2">
         {right}
         <button
@@ -28,6 +27,7 @@ export function MirrorHeader({ theme, onToggleTheme, right }: {
   );
 }
 
+// Glass login, few words. One login stays forever until sign out.
 export function MirrorLogin({ number, theme, onToggleTheme, onLogin }: {
   number: string;
   theme: 'light' | 'dark';
@@ -56,46 +56,65 @@ export function MirrorLogin({ number, theme, onToggleTheme, onLogin }: {
       <div aria-hidden className="pointer-events-none absolute -bottom-32 -right-32 h-80 w-80 rounded-full bg-violet-500/15 blur-3xl" />
       <MirrorHeader theme={theme} onToggleTheme={onToggleTheme} />
       <main className="relative flex flex-1 items-center justify-center px-4 py-10">
-        <GlassCard className="xm-glass-elevated w-full max-w-md border-t-2 border-t-cyan-500/70 p-7 sm:p-8">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-500/20 bg-cyan-500/12 text-cyan-600 dark:text-cyan-400">
-            <Eye className="h-6 w-6" />
+        <form
+          onSubmit={submit}
+          className="xm-glass-elevated w-full max-w-sm rounded-3xl p-7 text-center shadow-2xl [transform:perspective(900px)_rotateX(2deg)] sm:p-8"
+        >
+          <img src="/icons/xmirror-512.png" alt="Xmirror"
+            className="mx-auto h-20 w-20 rounded-[22px] shadow-[0_16px_36px_rgba(7,94,84,0.45)]" />
+          <h1 className="mt-3 font-[family-name:var(--font-hand)] text-4xl leading-none text-[var(--ink)]">Xmirror</h1>
+          <p className="mt-1 font-mono text-xs tabular-nums text-[var(--ink-muted)]">{maskPhoneNumber(number)}</p>
+          <input
+            id="mirror-password" type="password" autoComplete="current-password"
+            aria-label="Password" placeholder="Password"
+            value={password} onChange={e => setPassword(e.target.value)}
+            className="xm-input mt-5 text-center font-mono"
+          />
+          {error && (
+            <p role="alert" className="mt-3 rounded-xl border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400">
+              {error}
+            </p>
+          )}
+          <Button variant="accent" size="lg" type="submit" disabled={busy || !password.trim()} className="mt-4 w-full">
+            {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
+            {busy ? 'Inakagua…' : 'Ingia'}
+          </Button>
+        </form>
+      </main>
+      <InstallPopup number={number} />
+    </div>
+  );
+}
+
+// Beautiful OFF screen — no login while Xmirror is off. Capture keeps
+// running encrypted; everything shows again when turned ON.
+export function MirrorOff({ number, theme, onToggleTheme }: {
+  number: string;
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+}) {
+  return (
+    <div className="relative flex min-h-screen flex-col overflow-hidden bg-[var(--canvas)]">
+      <div aria-hidden className="pointer-events-none absolute -left-32 top-16 h-80 w-80 rounded-full bg-cyan-500/15 blur-3xl" />
+      <div aria-hidden className="pointer-events-none absolute -bottom-32 -right-32 h-80 w-80 rounded-full bg-violet-500/15 blur-3xl" />
+      <MirrorHeader theme={theme} onToggleTheme={onToggleTheme} />
+      <main className="relative flex flex-1 items-center justify-center px-4 py-10">
+        <div className="xm-glass-elevated w-full max-w-sm rounded-3xl p-8 text-center shadow-2xl [transform:perspective(900px)_rotateX(2deg)] sm:p-9">
+          <img src="/icons/xmirror-512.png" alt="Xmirror"
+            className="mx-auto h-20 w-20 rounded-[22px] opacity-80 grayscale-[35%] shadow-[0_16px_36px_rgba(7,94,84,0.35)]" />
+          <h1 className="mt-3 font-[family-name:var(--font-hand)] text-4xl leading-none text-[var(--ink)]">Xmirror</h1>
+          <p className="mt-1 font-mono text-xs tabular-nums text-[var(--ink-muted)]">{maskPhoneNumber(number)}</p>
+          <div className="mx-auto mt-6 flex w-fit items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-4 py-2">
+            <span className="relative flex h-2.5 w-2.5">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-60" />
+              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-amber-500" />
+            </span>
+            <span className="text-sm font-semibold text-[var(--ink)]">Xmirror is off</span>
           </div>
-          <h1 className="mt-4 text-2xl font-bold tracking-tight text-[var(--ink)]">Ingia Xmirror</h1>
-          <p className="mt-1 text-sm text-[var(--ink-muted)]">
-            Chats zako, zimesimbwa (encrypted). Password ndiyo ufunguo.
+          <p className="mt-4 text-xs leading-relaxed text-[var(--ink-muted)]">
+            Washa kwa <span className="font-mono font-semibold text-[var(--ink)]">.wa-mirror on</span>
           </p>
-          <form onSubmit={submit} className="mt-6 space-y-4">
-            <div>
-              <label htmlFor="mirror-username" className="mb-1.5 block text-xs font-semibold text-[var(--ink-muted)]">
-                Username (namba yako)
-              </label>
-              <input
-                id="mirror-username" readOnly value={maskPhoneNumber(number)}
-                className="xm-input font-mono tabular-nums opacity-80"
-              />
-            </div>
-            <div>
-              <label htmlFor="mirror-password" className="mb-1.5 block text-xs font-semibold text-[var(--ink-muted)]">
-                Password
-              </label>
-              <input
-                id="mirror-password" type="password" autoComplete="current-password"
-                value={password} onChange={e => setPassword(e.target.value)}
-                placeholder="Password uliyopewa na .wa-mirror on"
-                className="xm-input font-mono"
-              />
-            </div>
-            {error && (
-              <p role="alert" className="rounded-xl border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-400">
-                {error}
-              </p>
-            )}
-            <Button variant="accent" size="lg" type="submit" disabled={busy || !password.trim()} className="w-full">
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
-              {busy ? 'Inakagua…' : 'Ingia'}
-            </Button>
-          </form>
-        </GlassCard>
+        </div>
       </main>
     </div>
   );

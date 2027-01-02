@@ -5,6 +5,7 @@ export function loadConfig(env = process.env) {
     harakaKey: (env.HARAKAPAY_API_KEY || '').trim(),
     groqApiKey: (env.GROQ_API_KEY || '').trim(),
     adminKey: (env.ADMIN_KEY || '').trim(),
+    apiKey: (env.XBOT_API_KEY || '').trim(), // server-to-server (Roster)
     // Multi-service: every Render service gets its own id (xbot-1, xbot-2…)
     // and shares the same Supabase. Sessions are leased per service.
     serviceId: (env.SERVICE_ID || env.RENDER_SERVICE_NAME || 'xbot-1').trim(),

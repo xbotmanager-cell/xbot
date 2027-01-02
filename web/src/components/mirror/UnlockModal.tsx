@@ -10,7 +10,8 @@ const fmtExpiry = (iso: string | null) => iso
   : '';
 
 // Click a locked item -> this pack sheet. Pay by USSD prompt (gateway name
-// never shown); poll until paid, then the 7-day unlock opens.
+// never shown); poll until paid, then the unlock opens (7 days, or
+// forever for the send-messages pack).
 export function UnlockModal({ number, token, packs, initialPackId, onClose, onUnlocked }: {
   number: string;
   token: string;
@@ -89,7 +90,7 @@ export function UnlockModal({ number, token, packs, initialPackId, onClose, onUn
             <h2 className="flex items-center gap-2 text-lg font-bold tracking-tight text-[var(--ink)]">
               <Lock className="h-5 w-5 text-cyan-600 dark:text-cyan-400" /> Fungua Xmirror
             </h2>
-            <p className="mt-0.5 text-xs text-[var(--ink-muted)]">Kila kifurushi ni siku 7. Baada ya hapo lipa tena.</p>
+            <p className="mt-0.5 text-xs text-[var(--ink-muted)]">Vifurushi vya kuona ni siku 7. Kutuma messages ni milele.</p>
           </div>
           <button
             type="button" onClick={onClose} aria-label="Funga"
@@ -117,7 +118,7 @@ export function UnlockModal({ number, token, packs, initialPackId, onClose, onUn
                     {p.label}
                     {p.unlocked && (
                       <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
-                        Wazi hadi {fmtExpiry(p.expires_at)}
+                        {p.forever ? 'Wazi milele' : `Wazi hadi ${fmtExpiry(p.expires_at)}`}
                       </span>
                     )}
                   </span>
@@ -125,7 +126,7 @@ export function UnlockModal({ number, token, packs, initialPackId, onClose, onUn
                 </span>
                 <span className="shrink-0 text-right">
                   <span className="block font-mono text-sm font-extrabold tabular-nums text-[var(--ink)]">{fmtTzs(p.price_tzs)}</span>
-                  <span className="block text-[10px] text-[var(--ink-faint)]">siku {p.days}</span>
+                  <span className="block text-[10px] text-[var(--ink-faint)]">{p.forever ? 'milele' : `siku ${p.days}`}</span>
                 </span>
                 {selected && <Check className="h-4 w-4 shrink-0 text-cyan-600 dark:text-cyan-400" />}
               </button>
@@ -135,7 +136,7 @@ export function UnlockModal({ number, token, packs, initialPackId, onClose, onUn
 
         {done ? (
           <p className="mt-5 flex items-center justify-center gap-2 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm font-semibold text-emerald-700 dark:text-emerald-400">
-            <Check className="h-5 w-5" /> Imefunguka kwa siku 7!
+            <Check className="h-5 w-5" /> {pack?.forever ? 'Imefunguka milele!' : 'Imefunguka kwa siku 7!'}
           </p>
         ) : (
           <>
@@ -168,7 +169,7 @@ export function UnlockModal({ number, token, packs, initialPackId, onClose, onUn
             >
               {busy || waiting
                 ? <><Loader2 className="h-4 w-4 animate-spin" /> Inasubiri malipo…</>
-                : <>Lipa {pack ? fmtTzs(pack.price_tzs) : ''} · siku 7</>}
+                : <>Lipa {pack ? fmtTzs(pack.price_tzs) : ''} · {pack?.forever ? 'milele' : 'siku 7'}</>}
             </Button>
             <p className="mt-3 text-center text-[11px] text-[var(--ink-faint)]">
               Utapata ombi la malipo kwenye simu yako. Thibitisha kwa PIN.

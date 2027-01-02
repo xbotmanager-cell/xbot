@@ -19,7 +19,7 @@ interface Payload { sessions: AdminMirrorSession[]; features: MirrorFeature[]; p
 
 const FEATURE_LABEL: Record<MirrorFeature, string> = {
   numbers: 'Namba kamili', video: 'Video', audio: 'Sauti', sticker: 'Sticker',
-  image: 'Picha', document: 'Document', groups: 'Groups', calls: 'Call logs',
+  image: 'Picha', document: 'Document', groups: 'Groups', calls: 'Call logs', send: 'Tuma messages (milele)',
 };
 
 // Admin: manually set a user's deployment pack and pick Xmirror accesses
@@ -82,7 +82,7 @@ export function XmirrorAdmin({ adminToken, toast }: {
     if (!selected) return;
     run(() => apiRequest('/api/admin/xmirror', {
       method: 'POST', adminToken,
-      body: { session_id: selected.id, pack_id: pack.id, days: Number(days) || pack.days, mode: 'grant' },
+      body: { session_id: selected.id, pack_id: pack.id, days: pack.forever ? undefined : (Number(days) || pack.days || 7), mode: 'grant' },
     }), `Pack ${pack.label} imewashwa.`);
   };
 
@@ -126,7 +126,7 @@ export function XmirrorAdmin({ adminToken, toast }: {
               <div className="mt-1 truncate font-mono text-[11px] text-[var(--ink-faint)]">{s.id}</div>
               <div className="mt-1 text-[11px] text-[var(--ink-muted)]">
                 {s.free ? 'Kila kitu wazi milele'
-                  : `${Object.values(s.unlocks.features).filter(f => f.unlocked).length}/8 access wazi`}
+                  : `${Object.values(s.unlocks.features).filter(f => f.unlocked).length}/9 access wazi`}
                 {s.account?.paid_until ? ` · pack mpaka ${formatDateTime(s.account.paid_until)}` : ''}
               </div>
             </button>
@@ -188,7 +188,7 @@ export function XmirrorAdmin({ adminToken, toast }: {
                           <span className="min-w-0">
                             <span className="block text-sm font-semibold">{FEATURE_LABEL[f]}</span>
                             <span className="block text-[11px] text-[var(--ink-muted)]">
-                              {st?.unlocked ? `Wazi mpaka ${formatDateTime(st.expires_at)}` : 'Imefungwa'}
+                              {st?.unlocked ? (st.forever ? 'Wazi milele' : `Wazi mpaka ${formatDateTime(st.expires_at)}`) : 'Imefungwa'}
                             </span>
                           </span>
                         </label>

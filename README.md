@@ -142,10 +142,12 @@ every command/auto feature except `.wa-mirror off`. Chats are mirrored to
 Supabase encrypted (PBKDF2 -> AES-256-GCM; key from the generated password,
 never stored). The Xmirror website decrypts in the browser: contact names,
 profile pictures, search, typing, blue ticks, reactions, real media via
-Cloudinary links. Paid unlocks (7 days each, per session, expiry in
-Supabase): full numbers TZS 5,000 · video 10,000 · audio/sticker/image
-15,000 · all media+numbers 30,000 · groups+call logs 20,000 · everything
-50,000. Locked data is separate encrypted secret rows the API withholds
+Cloudinary links. Paid unlocks (per session, expiry in Supabase):
+viewing packs 7 days each — full numbers TZS 5,000 · video 10,000 ·
+audio/sticker/image 15,000 · all media+numbers 30,000 · groups+call
+logs 20,000 · everything to view 50,000 — plus **send messages from the
+browser TZS 50,000 FOREVER** (one payment, never expires; composer in
+each chat, locked composer opens the pack). Owner number is free. Locked data is separate encrypted secret rows the API withholds
 until paid; groups show name+picture only and call logs (audio/video,
 minutes used) stay locked until then. Clicking a locked item opens its
 pack; payment is a USSD prompt (gateway name never shown). Run

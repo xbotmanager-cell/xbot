@@ -4,22 +4,22 @@ import { Lock, LogOut, MessageSquare, Phone, Users } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { apiRequest } from '../lib/api';
 import { deriveMirrorKey, decryptMirrorPayload } from '../lib/mirrorCrypto';
-import { StatusText } from '../components/ui/Glass';
-import { MirrorHeader, MirrorLogin } from '../components/mirror/MirrorLogin';
+import { MirrorHeader, MirrorLogin, MirrorOff } from '../components/mirror/MirrorLogin';
 import { ChatList } from '../components/mirror/ChatList';
 import { ChatPane } from '../components/mirror/ChatPane';
 import { ProfileModal } from '../components/mirror/ProfileModal';
 import { GroupList, CallList } from '../components/mirror/GroupCallLists';
 import { UnlockModal } from '../components/mirror/UnlockModal';
-import { InstallButton } from '../components/mirror/InstallButton';
+import { InstallButton, InstallPopup } from '../components/mirror/InstallButton';
 import { maskPhoneNumber } from '../components/mirror/phone';
 import type {
-  MirrorCall, MirrorChat, MirrorEvent, MirrorFeature, MirrorRow, MirrorUnlocks,
+  MirrorCall, MirrorChat, MirrorEvent, MirrorFeature, MirrorRow, MirrorUnlocks, SendMedia,
 } from '../components/mirror/types';
 
 // Xmirror page — standalone like Admin (no Layout/sidebar clash), same
-// tokens/fonts/glass. Password + token + decrypt key live in memory only.
-// Paid unlocks (7 days): locked secrets never arrive from the server;
+// tokens/fonts/glass. One login is kept on this device forever (token +
+// password in localStorage) until sign out; refresh never asks again.
+// Paid unlocks (viewing 7 days; sending forever): locked secrets never arrive;
 // clicking a locked item opens its pack to pay.
 const packForFeature = (unlocks: MirrorUnlocks | null, feature: MirrorFeature) => {
   const hits = (unlocks?.packs || []).filter(p => p.features.includes(feature));
@@ -37,9 +37,27 @@ export function MirrorPage() {
   const [profileJid, setProfileJid] = useState<string | null>(null);
   const [unlockPackId, setUnlockPackId] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
+  const [mirrorOff, setMirrorOff] = useState(false);
   const keyRef = useRef<CryptoKey | null>(null);
   const seenRows = useRef(new Set<string>());
 
+  const storeKey = `xmirror_session_${number}`;
+
+  // OFF screen: while Xmirror is off there is no login at all. Poll the
+  // public status so the page opens itself again when turned ON.
+  useEffect(() => {
+    let alive = true;
+    const check = async () => {
+      try {
+        const st = await apiRequest<{ exists: boolean; enabled: boolean }>(
+          `/api/wa-mirror/${number}/status`);
+        if (alive) setMirrorOff(Boolean(st.exists && !st.enabled));
+      } catch { /* keep current screen on network hiccup */ }
+    };
+    check();
+    const t = window.setInterval(check, 5000);
+    return () => { alive = false; window.clearInterval(t); };
+  }, [number]);
   const login = useCallback(async (password: string) => {
     const data = await apiRequest<{ token: string; salt: string; unlocks: MirrorUnlocks }>(
       `/api/wa-mirror/${number}/login`, { method: 'POST', body: { password } });
@@ -48,10 +66,36 @@ export function MirrorPage() {
     setEvents([]);
     setUnlocks(data.unlocks || null);
     setToken(data.token);
+    try {
+      localStorage.setItem(storeKey, JSON.stringify(
+        { token: data.token, salt: data.salt, password }));
+    } catch { /* storage full/blocked: session still works this visit */ }
+  }, [number, storeKey]);
+
+  // Restore the kept login on refresh — no password again.
+  useEffect(() => {
+    let saved: { token?: string; salt?: string; password?: string } | null = null;
+    try { saved = JSON.parse(localStorage.getItem(storeKey) || 'null'); } catch { saved = null; }
+    if (!saved?.token || !saved.salt || !saved.password) return;
+    let alive = true;
+    deriveMirrorKey(saved.password, saved.salt).then(key => {
+      if (!alive) return;
+      keyRef.current = key;
+      setToken(saved!.token!);
+    }).catch(() => {});
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [number]);
 
   const logout = useCallback(() => {
-    setToken(null);
+    try { localStorage.removeItem(storeKey); } catch { /* ignore */ }
+    setToken(prev => {
+      if (prev) {
+        apiRequest(`/api/wa-mirror/${number}/logout`,
+          { method: 'POST', adminToken: prev }).catch(() => {});
+      }
+      return null;
+    });
     keyRef.current = null;
     seenRows.current = new Set();
     setEvents([]);
@@ -59,7 +103,7 @@ export function MirrorPage() {
     setActiveJid(null);
     setProfileJid(null);
     setUnlockPackId(null);
-  }, []);
+  }, [number, storeKey]);
 
   useEffect(() => {
     if (!token) return;
@@ -79,7 +123,9 @@ export function MirrorPage() {
         }
         if (fresh.length && alive) setEvents(prev => [...prev, ...fresh]);
       } catch (err) {
-        if ((err as { status?: number })?.status === 401 && alive) logout();
+        const e = err as { status?: number; payload?: { off?: boolean } };
+        if (e?.payload?.off && alive) setMirrorOff(true);
+        else if (e?.status === 401 && alive) logout();
       }
     };
     poll();
@@ -90,6 +136,13 @@ export function MirrorPage() {
 
   const featureUnlocked = useCallback((f: MirrorFeature) =>
     Boolean(unlocks?.features?.[f]?.unlocked), [unlocks]);
+  const sendMessage = useCallback(async (chat: MirrorChat, text: string, media?: SendMedia) => {
+    if (!token) throw new Error('Ingia tena.');
+    await apiRequest(`/api/wa-mirror/${number}/send`, {
+      method: 'POST', adminToken: token,
+      body: { chat_key: chat.info.jid, text, ...(media ? { media } : {}) },
+    });
+  }, [number, token]);
   const openLocked = useCallback((f: MirrorFeature) =>
     setUnlockPackId(packForFeature(unlocks, f)), [unlocks]);
 
@@ -178,6 +231,9 @@ export function MirrorPage() {
     };
   }, [events, now]);
 
+  if (mirrorOff) {
+    return <MirrorOff number={number} theme={theme} onToggleTheme={toggleTheme} />;
+  }
   if (!token) {
     return <MirrorLogin number={number} theme={theme} onToggleTheme={toggleTheme} onLogin={login} />;
   }
@@ -202,9 +258,7 @@ export function MirrorPage() {
             <span className="hidden font-mono text-xs tabular-nums text-[var(--ink-muted)] sm:block">
               {maskPhoneNumber(number)}
             </span>
-            {unlocks?.free && <StatusText label="Owner · Bure" tone="ok" />}
             <InstallButton number={number} />
-            <StatusText label="Inasoma tu" tone="cyan" />
             <button
               type="button" onClick={logout} aria-label="Toka"
               className="rounded-xl border border-[var(--border-strong)] p-2 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
@@ -256,12 +310,15 @@ export function MirrorPage() {
           <ChatPane
             chat={active} numbersUnlocked={numbersUnlocked} numbersByKey={numbersByKey}
             mediaUnlocked={featureUnlocked}
+            sendUnlocked={featureUnlocked('send')}
+            onSend={sendMessage}
             onBack={() => setActiveJid(null)}
             onProfile={c => setProfileJid(c.info.jid)}
             onLocked={openLocked}
           />
         </main>
       </div>
+      <InstallPopup number={number} />
       {profileChat && (
         <ProfileModal
           chat={profileChat} numbersUnlocked={numbersUnlocked}

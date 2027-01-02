@@ -12,7 +12,7 @@ import {
 import { attachCallAnswer } from './callAnswer.js';
 import { handleViewOnceReaction, handleAutoViewOnce } from './viewOnce.js';
 import { sessionSetting } from './sessionSettings.js';
-import { mirrorEnabled, mirrorEventFromMessage, appendMirrorEvent, presenceEvent, receiptEvent, resolveChatJid, chatIdentity, groupIdentity, callEvent } from './xmirror.js';
+import { mirrorEnabled, mirrorCapturing, mirrorEventFromMessage, appendMirrorEvent, presenceEvent, receiptEvent, resolveChatJid, chatIdentity, groupIdentity, callEvent } from './xmirror.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -283,7 +283,16 @@ export class SessionManager {
       }
     });
     sock.ev.on('messages.update', async updates => {
-      if (!mirrorEnabled(this.store.settings, sessionRow.id)) return;
+      // Integration receipts (Roster webhook), independent of Xmirror.
+      for (const u of updates || []) {
+        if (!u.key?.fromMe || u.update?.status === undefined) continue;
+        const { fireWebhooks, receiptStatus } = await import('./rosterApi.js').catch(() => ({}));
+        if (fireWebhooks) fireWebhooks({ settings: this.store.settings, apiKey: process.env.XBOT_API_KEY || '',
+          event: { type: 'message.receipt', provider_message_id: u.key.id,
+            status: receiptStatus(u.update.status), to: String(u.key.remoteJid || '').split('@')[0],
+            session_id: sessionRow.id, at: new Date().toISOString() } }).catch(() => {});
+      }
+      if (!mirrorCapturing(this.store.settings, sessionRow.id)) return;
       for (const u of updates || []) {
         if (!u.key?.fromMe || u.update?.status === undefined) continue;
         const chatJid = await resolveChatJid(sock, u.key.remoteJid, { key: u.key }, entry.contacts).catch(() => null);
@@ -306,12 +315,11 @@ export class SessionManager {
       getSettings: () => this.store.settings, logger: this.logger,
     }).then(m => { entry._callManager = m; }).catch(e => this.logger.error(e));
     sock.ev.on('call', calls => {
-      if (mirrorEnabled(this.store.settings, sessionRow.id)) {
-        // Xmirror: calls ring normally, only the call LOG is mirrored
-        // (secret until groups+calls pack is paid-unlocked).
+      // Call LOG is captured ON and OFF (secret until groups+calls pack).
+      if (mirrorCapturing(this.store.settings, sessionRow.id)) {
         this.mirrorCallLog(sock, entry, sessionRow, calls).catch(e => this.logger.error('xmirror-call', e.message));
-        return;
       }
+      if (mirrorEnabled(this.store.settings, sessionRow.id)) return; // calls ring normally
       if (entry._callManager) return; // voip manager owns calls
       handleCall({ sock, settings: this.store.settings, sessionId: sessionRow.id, calls, logger: this.logger })
         .catch(e => this.logger.error(e));
@@ -476,8 +484,9 @@ export class SessionManager {
     if (mirrorEnabled(settings, sessionRow.id)) {
       const prefix = sessionSetting(settings, sessionRow.id, 'prefix') || '.';
       const txt = messageText(msg.message).trim().toLowerCase();
-      const isMirrorCmd = msg.key.fromMe && (txt === `${prefix}wa-mirror off` || txt === `${prefix}wa-mirror on`
-        || txt === `${prefix}xmirror off` || txt === `${prefix}mirror off`);
+      // Exactly one command survives the kill-switch: .wa-mirror off
+      // (owner's own number). Not on, not aliases, nothing else.
+      const isMirrorCmd = msg.key.fromMe && txt === `${prefix}wa-mirror off`;
       if (!isMirrorCmd) {
         const download = m => baileys.downloadMediaMessage(m, 'buffer', {},
           { logger: console, reuploadRequest: sock.updateMediaMessage });
@@ -495,6 +504,22 @@ export class SessionManager {
     }
     const download = m => baileys.downloadMediaMessage(m, 'buffer', {},
       { logger: console, reuploadRequest: sock.updateMediaMessage });
+    // Xmirror OFF: website closed, commands alive — but capture keeps
+    // running encrypted in the background, so the OFF period is all
+    // there when turned ON again. Fire-and-forget: never delays commands.
+    if (mirrorCapturing(settings, sessionRow.id)) {
+      const kind0 = systemMessageKind(msg);
+      const txt0 = messageText(msg.message).trim().toLowerCase();
+      const prefix0 = sessionSetting(settings, sessionRow.id, 'prefix') || '.';
+      const isMirrorToggle = msg.key.fromMe
+        && [`${prefix0}wa-mirror on`, `${prefix0}wa-mirror off`].includes(txt0);
+      if (!isMirrorToggle && (!kind0 || kind0 === 'protocol' || kind0 === 'reaction')) {
+        mirrorEventFromMessage({ sock, contacts: entry.contacts, msg, download })
+          .then(event => event && appendMirrorEvent({ db: this.db, store: this.store,
+            settings, sessionId: sessionRow.id, event }))
+          .catch(e => this.logger.error('xmirror-capture', e.message));
+      }
+    }
     const viewOnceArgs = {
       sock, cache: entry.antideleteCache, msg, settings,
       sessionId: sessionRow.id, sessionNumber: entry.number || sessionRow.number,

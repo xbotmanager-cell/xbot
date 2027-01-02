@@ -1,12 +1,16 @@
 // Xmirror — WhatsApp Mirror. `.wa-mirror on` generates a password/key and a
 // private link (xbot.lupinverse.site/wa-mirror/<number>/). While ON, every
-// bot command/auto feature is killed (only `.wa-mirror off` works) and DM
-// chats (never groups) are mirrored to Supabase ENCRYPTED: the key is
+// bot command/auto feature is killed (only `.wa-mirror off` works). OFF
+// only closes the website + kill-switch: capture keeps running encrypted
+// with the same key, so turning ON again shows everything, including the
+// whole OFF period (same link, same password — nothing is wiped). Chats
+// are mirrored to Supabase ENCRYPTED: the key is
 // derived from the generated password (PBKDF2 -> AES-256-GCM), the derived
 // key lives only in this process memory, and Supabase stores only salt +
 // verifier + ciphertext. The website derives the same key from the password
 // the user types and decrypts in the browser — the server never decrypts.
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { unwrapMessage, messageText, quotedOfMessage, findMedia, wrapperFlags } from './messageEngine.js';
 import { uploadToCloudinary } from './cloudinary.js';
 import { featureForMediaType, featureUnlocked } from './xmirrorUnlocks.js';
@@ -15,12 +19,38 @@ export const MIRROR_PBKDF2_ITERATIONS = 210000;
 const keysInMemory = new Map(); // sessionId -> Buffer(32) derived key
 const writeQueues = new Map(); // sessionId -> Promise chain (settings fallback)
 const picCache = new Map(); // jid -> { url, at }
+// sessionId -> Map(chatKey -> real jid). Memory only: the real number is
+// never stored in Supabase in plaintext, but the live process that
+// mirrored a chat can resolve its chat key when the (paid) browser user
+// sends a message back into that chat.
+const chatTargets = new Map();
+export function rememberMirrorChat(sessionId, event) {
+  const jid = event?.chat?.jid || event?.chatJid;
+  if (!sessionId || !jid || String(jid).endsWith('@lid')) return;
+  if (!chatTargets.has(sessionId)) chatTargets.set(sessionId, new Map());
+  chatTargets.get(sessionId).set(chatKeyOf(jid), String(jid));
+}
+export const resolveMirrorChat = (sessionId, chatKey) =>
+  chatTargets.get(sessionId)?.get(String(chatKey || '')) || null;
 
 export const mirrorStateOf = (settings, sessionId) =>
   (sessionId ? settings?.xmirror?.[sessionId] : null) || null;
 export const mirrorEnabled = (settings, sessionId) =>
   Boolean(mirrorStateOf(settings, sessionId)?.enabled);
+// Capture runs ON and OFF alike once Xmirror has been set up and the key
+// is in this process. A restart loses the in-memory key; the next
+// `.wa-mirror on` then issues a fresh password (old ciphertext unreadable).
+export const mirrorCapturing = (settings, sessionId) =>
+  Boolean(mirrorStateOf(settings, sessionId) && keysInMemory.has(sessionId));
 export const mirrorKeyReady = sessionId => keysInMemory.has(sessionId);
+// State for a website number (login/status), whatever session owns it.
+export function mirrorStateForNumber(settings, number) {
+  const num = userPart(number);
+  for (const [sessionId, st] of Object.entries(settings?.xmirror || {})) {
+    if (st?.number === num) return { sessionId, ...st };
+  }
+  return null;
+}
 
 const userPart = jid => String(jid || '').split('@')[0].split(':')[0].replace(/\D/g, '');
 export const chatKeyOf = jid =>
@@ -59,25 +89,42 @@ async function saveMirrorState(store, settings, sessionId, state) {
   settings.xmirror = all;
 }
 
-// Turn mirror ON: fresh password/key, old mirrored data wiped (it was
-// encrypted with the old key and could never be read again).
+// Turn mirror ON. If it was set up before and the key is still in memory
+// (the normal OFF -> ON path), reuse the same password/link and keep ALL
+// captured data, including the OFF period. Fresh password + wipe only
+// when there is no usable key (first setup, or after a restart).
 export async function enableMirror({ store, settings, sessionId, number }) {
+  const existing = mirrorStateOf(settings, sessionId);
+  const domain0 = settings?.site_domain || 'xbot.lupinverse.site';
+  if (existing && keysInMemory.has(sessionId)) {
+    const num = existing.number || userPart(number);
+    await saveMirrorState(store, settings, sessionId,
+      { ...existing, enabled: true, capture: true, number: num });
+    return { password: null, reused: true,
+      link: `https://${domain0}/wa-mirror/${num}/`, number: num };
+  }
+  chatTargets.delete(sessionId);
   const password = generateMirrorPassword();
   const salt = crypto.randomBytes(16).toString('base64');
   const key = deriveMirrorKey(password, salt);
   keysInMemory.set(sessionId, key);
   await wipeMirrorData({ db: store.db, store, settings, sessionId }).catch(() => {});
   await saveMirrorState(store, settings, sessionId, {
-    enabled: true, number: userPart(number), salt, verifier: verifierOf(key),
-    created_at: new Date().toISOString(),
+    enabled: true, capture: true, number: userPart(number), salt,
+    verifier: verifierOf(key), created_at: new Date().toISOString(),
   });
   const domain = settings?.site_domain || 'xbot.lupinverse.site';
   return { password, link: `https://${domain}/wa-mirror/${userPart(number)}/`, number: userPart(number) };
 }
 
+// OFF closes the website and lifts the kill-switch, but capture keeps
+// running encrypted with the same key — messages from the OFF period are
+// all there when it is turned ON again. Key/state/data are kept.
 export async function disableMirror({ store, settings, sessionId }) {
-  keysInMemory.delete(sessionId);
-  await saveMirrorState(store, settings, sessionId, null);
+  const st = mirrorStateOf(settings, sessionId);
+  if (!st) return;
+  await saveMirrorState(store, settings, sessionId,
+    { ...st, enabled: false, capture: true, disabled_at: new Date().toISOString() });
 }
 
 // Website login: username = number, password = generated key. Returns the
@@ -109,6 +156,9 @@ export function splitMirrorEvent(event) {
     if (!msg) return;
     const feature = featureForMediaType(msg.type);
     msg.mediaFeature = msg.media?.url ? feature : (feature || null);
+    // Media the owner just sent from the browser stays visible to them
+    // (still inside the encrypted payload; viewing packs gate others').
+    if (msg.browserSent && msg.media?.url) { msg.mediaFeature = null; return; }
     if (msg.media?.url && feature) {
       secrets.push({ kind: 'secret', feature, chatJid, messageId: msg.id, media: msg.media, at: msg.at });
     }
@@ -155,7 +205,8 @@ export function splitMirrorEvent(event) {
 export async function appendMirrorEvent({ db, store, settings, sessionId, event }) {
   const key = keysInMemory.get(sessionId);
   const st = mirrorStateOf(settings, sessionId);
-  if (!key || !st?.enabled || !event) return false;
+  if (!key || !st || !event) return false; // ON or OFF: capture always
+  rememberMirrorChat(sessionId, event);
   const { publicEvent, secrets } = splitMirrorEvent(event);
   const mkRow = ev => ({
     id: `xm_${crypto.randomBytes(8).toString('hex')}`,
@@ -296,6 +347,48 @@ export async function chatIdentity(sock, contacts, jid, msg) {
   return { jid: resolved, number, name, pic };
 }
 
+
+// Every sticker kind WhatsApp sends: normal, animated, sound (audioMessage
+// nested in stickerMessage, wrapped in audioStickerMessage), Lottie
+// (.was zip, application/was) and sticker packs (zip of stickers).
+export function stickerKindOf(data = {}) {
+  if (data.audioMessage) return 'sound';
+  if (data.isLottie || String(data.mimetype || '') === 'application/was') return 'lottie';
+  if (data.isAnimated) return 'animated';
+  return 'normal';
+}
+// Minimal ZIP reader (stored + deflate) for sticker-pack / Lottie .was
+// files. Returns [{ name, data }] capped, never throws on junk input.
+export function extractZipEntries(buffer, { maxEntries = 64, maxBytes = 2 * 1024 * 1024 } = {}) {
+  const out = [];
+  if (!Buffer.isBuffer(buffer) || buffer.length < 30) return out;
+  let off = 0; let total = 0;
+  while (off + 30 <= buffer.length && out.length < maxEntries) {
+    if (buffer.readUInt32LE(off) !== 0x04034b50) break;
+    const method = buffer.readUInt16LE(off + 8);
+    const compSize = buffer.readUInt32LE(off + 18);
+    const nameLen = buffer.readUInt16LE(off + 26);
+    const extraLen = buffer.readUInt16LE(off + 28);
+    const name = buffer.subarray(off + 30, off + 30 + nameLen).toString('utf8');
+    const start = off + 30 + nameLen + extraLen;
+    const comp = buffer.subarray(start, start + compSize);
+    if (comp.length < compSize) break;
+    try {
+      const data = method === 8 ? zlib.inflateRawSync(comp) : Buffer.from(comp);
+      total += data.length;
+      if (total > maxBytes) break;
+      if (name && !name.endsWith('/')) out.push({ name, data });
+    } catch { break; }
+    off = start + compSize;
+  }
+  return out;
+}
+const dataUrlOf = (buffer, mime) =>
+  `data:${mime || 'application/octet-stream'};base64,${buffer.toString('base64')}`;
+const mimeOfName = name => /\.webp$/i.test(name) ? 'image/webp'
+  : /\.png$/i.test(name) ? 'image/png' : /\.jpe?g$/i.test(name) ? 'image/jpeg'
+  : /\.gif$/i.test(name) ? 'image/gif' : null;
+
 const MEDIA_LABELS = {
   imageMessage: ['image', 'Picha'], videoMessage: ['video', 'Video'],
   stickerMessage: ['sticker', 'Sticker'], documentMessage: ['document', 'Document'],
@@ -345,12 +438,15 @@ export async function mirrorEventFromMessage({ sock, contacts, msg, download, up
     return null;
   }
 
-  const media = findMedia(msg.message);
+  const packData = inner.stickerPackMessage || null;
+  const media = packData ? { type: 'stickerPackMessage', data: packData } : findMedia(msg.message);
   let type = 'text'; let label = null;
   if (media) {
     if (media.type === 'audioMessage') {
       type = media.data?.ptt ? 'voice' : 'audio';
       label = media.data?.ptt ? 'Voice note' : 'Audio';
+    } else if (media.type === 'stickerPackMessage') {
+      type = 'sticker'; label = 'Sticker pack';
     } else {
       [type, label] = MEDIA_LABELS[media.type] || ['media', 'Media'];
       const mime = String(media.data?.mimetype || '');
@@ -367,15 +463,68 @@ export async function mirrorEventFromMessage({ sock, contacts, msg, download, up
     try {
       const buffer = await download(msg);
       const up = uploadMedia || uploadToCloudinary;
-      const saved = buffer?.length && await up(buffer, {
-        type, mime: media.data?.mimetype || '',
-        fileName: media.data?.fileName || '',
-        folder: `xmirror/${chatKeyOf(chat.jid)}`,
-      }).catch(() => null);
-      if (saved?.url) {
-        mediaInfo = { ...saved, mime: media.data?.mimetype || null,
-          fileName: media.data?.fileName || null,
-          seconds: media.data?.seconds || null };
+      const folder = `xmirror/${chatKeyOf(chat.jid)}`;
+      const kind = type === 'sticker'
+        ? (media.type === 'stickerPackMessage' ? 'pack' : stickerKindOf(media.data)) : null;
+      const upload = (buf, t, mime, fileName = '') => buf?.length
+        ? up(buf, { type: t, mime, fileName, folder }).catch(() => null) : null;
+      if (buffer?.length && kind === 'pack') {
+        // Pack ZIP -> show the stickers themselves (grid), uploaded when
+        // Cloudinary is set, small data URLs inside the encrypted payload
+        // otherwise, so packs always show.
+        const imgs = extractZipEntries(buffer)
+          .filter(e => mimeOfName(e.name)).slice(0, 12);
+        const stickers = [];
+        let budget = 1500 * 1024;
+        for (const img of imgs) {
+          const saved = await upload(img.data, 'sticker', mimeOfName(img.name));
+          if (saved?.url) stickers.push(saved.url);
+          else if (img.data.length <= budget) {
+            budget -= img.data.length;
+            stickers.push(dataUrlOf(img.data, mimeOfName(img.name)));
+          }
+        }
+        if (stickers.length) {
+          mediaInfo = { url: stickers[0], stickers, stickerKind: 'pack',
+            mime: 'image/webp', bytes: buffer.length,
+            packName: media.data?.name || null };
+        }
+      } else if (buffer?.length && kind === 'lottie') {
+        // Lottie .was ZIP: poster image inside, else the jpeg thumbnail.
+        const img = extractZipEntries(buffer).find(e => mimeOfName(e.name));
+        const poster = img ? dataUrlOf(img.data, mimeOfName(img.name))
+          : media.data?.jpegThumbnail
+            ? dataUrlOf(Buffer.from(media.data.jpegThumbnail), 'image/jpeg') : null;
+        if (poster) {
+          mediaInfo = { url: poster, stickerKind: 'lottie',
+            mime: 'application/was', bytes: buffer.length };
+        }
+      } else if (buffer?.length) {
+        const saved = await upload(buffer, type,
+          media.data?.mimetype || '', media.data?.fileName || '');
+        if (saved?.url) {
+          mediaInfo = { ...saved, mime: media.data?.mimetype || null,
+            fileName: media.data?.fileName || null,
+            seconds: media.data?.seconds || null, stickerKind: kind };
+        } else if (type === 'sticker' && buffer.length <= 800 * 1024) {
+          // No Cloudinary (or upload failed): sticker rides encrypted as a
+          // data URL — normal + animated WebP show exactly, always.
+          mediaInfo = { url: dataUrlOf(buffer, media.data?.mimetype || 'image/webp'),
+            stickerKind: kind, mime: media.data?.mimetype || 'image/webp',
+            bytes: buffer.length };
+        }
+        // Sound sticker: the audio is nested in stickerMessage; download
+        // and mirror it too so the sticker plays its sound in Xmirror.
+        if (mediaInfo && kind === 'sound' && media.data?.audioMessage) {
+          const audioBuf = await download({ key: msg.key,
+            message: { audioMessage: media.data.audioMessage } }).catch(() => null);
+          if (audioBuf?.length) {
+            const aMime = media.data.audioMessage.mimetype || 'audio/ogg; codecs=opus';
+            const aSaved = await upload(audioBuf, 'audio', aMime);
+            mediaInfo.soundUrl = aSaved?.url
+              || (audioBuf.length <= 800 * 1024 ? dataUrlOf(audioBuf, aMime) : null);
+          }
+        }
       }
     } catch { /* label-only fallback */ }
   }

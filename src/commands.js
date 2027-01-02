@@ -678,13 +678,18 @@ def('Owner', 'wa-mirror', 'Xmirror: mirror chats encrypted to website, kills all
   const number = userPart(ctx.session?.number || ctx.sock?.user?.id);
   if (action === 'off') {
     await disableMirror({ store: ctx.store, settings: ctx.settings, sessionId: sid });
-    return reply(ctx, '🪞 Xmirror OFF. Bot commands are back.');
+    return reply(ctx, '🪞 Xmirror OFF. Website imefungwa, commands zimerudi. Messages zinaendelea kuhifadhiwa encrypted — ukiwasha tena zote zitaonekana, hata za kipindi hiki.');
   }
   if (action === 'on') {
     const r = await enableMirror({ store: ctx.store, settings: ctx.settings, sessionId: sid, number });
-    const text = ['🪞 *Xmirror ON*', '', `🔗 Link: ${r.link}`, `👤 Username: ${r.number}`,
-      `🔑 Password: ${r.password}`, '', 'Chats only, encrypted. All commands are OFF.',
-      'Turn back: .wa-mirror off'].join('\n');
+    const text = r.reused
+      ? ['🪞 *Xmirror ON*', '', `🔗 Link: ${r.link}`, `👤 Username: ${r.number}`,
+        '🔑 Password: ile ile ya mwanzo', '',
+        'Messages zote zipo, hata za kipindi cha OFF. All commands are OFF.',
+        'Turn back: .wa-mirror off'].join('\n')
+      : ['🪞 *Xmirror ON*', '', `🔗 Link: ${r.link}`, `👤 Username: ${r.number}`,
+        `🔑 Password: ${r.password}`, '', 'Chats only, encrypted. All commands are OFF.',
+        'Turn back: .wa-mirror off'].join('\n');
     // Password goes to the owner's own DM only, never the group.
     await ctx.sock.sendMessage(`${number}@s.whatsapp.net`, { text }).catch(() => {});
     if (userPart(ctx.jid) !== number) return reply(ctx, '🪞 Xmirror ON. Link + password sent to your DM.');
@@ -693,7 +698,9 @@ def('Owner', 'wa-mirror', 'Xmirror: mirror chats encrypted to website, kills all
   const st = mirrorStateOf(ctx.settings, sid);
   return reply(ctx, st?.enabled
     ? `🪞 Xmirror is ON for ${st.number}. Turn off: .wa-mirror off`
-    : '🪞 Xmirror is OFF. Turn on: .wa-mirror on');
+    : st
+      ? '🪞 Xmirror is OFF (website imefungwa, capture inaendelea encrypted). Turn on: .wa-mirror on'
+      : '🪞 Xmirror is OFF. Turn on: .wa-mirror on');
 }, ['xmirror', 'mirror']);
 def('General', 'pair', 'Generate a WhatsApp pairing code for a number', 'pair <number>', async ctx => {
   const raw = ctx.argText || userPart(ctx.sender);
@@ -3212,8 +3219,10 @@ export async function handleCommand(ctx) {
     return false;
   }
 
-  // Xmirror kill-switch: while ON, no command runs except .wa-mirror itself.
-  if (mirrorEnabled(ctx.settings, ctx.session?.id) && cmd.name !== 'wa-mirror') return false;
+  // Xmirror kill-switch: while ON, NO command runs except exactly
+  // `.wa-mirror off` — not .wa-mirror on, not aliases, nothing else.
+  if (mirrorEnabled(ctx.settings, ctx.session?.id)
+    && !(name === 'wa-mirror' && (args[0] || '').toLowerCase() === 'off')) return false;
   ctx.cmdName = cmd.name;
   ctx.args = args;
   ctx.argText = args.join(' ').trim();

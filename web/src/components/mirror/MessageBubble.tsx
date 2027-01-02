@@ -1,6 +1,7 @@
+import { useRef, useState } from 'react';
 import {
   Check, CheckCheck, Download, FileText, Image as ImageIcon, MapPin, Mic,
-  Sticker, Trash2, User, Video, BarChart3, AudioLines, Lock,
+  Sticker, Trash2, Volume2, User, Video, BarChart3, AudioLines, Lock,
 } from 'lucide-react';
 import type { MirrorFeature, MirrorMessage } from './types';
 
@@ -57,13 +58,52 @@ function LockedMedia({ msg, mine, onLocked }: {
   );
 }
 
+
+// Normal / animated / sound / Lottie / pack stickers, all shown.
+function StickerView({ msg }: { msg: MirrorMessage }) {
+  const m = msg.media!;
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  if (m.stickerKind === 'pack' && m.stickers?.length) {
+    return (
+      <div className="mb-1">
+        <div className="grid w-52 grid-cols-3 gap-1.5">
+          {m.stickers.map((src, i) => (
+            <img key={i} src={src} alt="Sticker" loading="lazy"
+              className="h-16 w-16 rounded-xl object-contain" />
+          ))}
+        </div>
+        {m.packName && <p className="mt-1 text-[11px] font-semibold opacity-70">{m.packName}</p>}
+      </div>
+    );
+  }
+  return (
+    <div className="relative mb-1 w-fit">
+      <img src={m.url} alt="Sticker" loading="lazy"
+        className="h-36 w-36 object-contain" />
+      {m.stickerKind === 'sound' && m.soundUrl && (
+        <>
+          <audio ref={audioRef} src={m.soundUrl} preload="metadata"
+            onEnded={() => setPlaying(false)} />
+          <button type="button" aria-label="Cheza sauti ya sticker"
+            onClick={() => {
+              const a = audioRef.current; if (!a) return;
+              if (playing) { a.pause(); setPlaying(false); }
+              else { a.currentTime = 0; a.play().catch(() => {}); setPlaying(true); }
+            }}
+            className={`absolute bottom-1 right-1 flex h-8 w-8 items-center justify-center rounded-full text-white shadow-lg transition-transform active:scale-95 ${playing ? 'bg-cyan-500' : 'bg-black/55 backdrop-blur'}`}>
+            <Volume2 className="h-4 w-4" />
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
 function MediaView({ msg, mine }: { msg: MirrorMessage; mine: boolean }) {
   const m = msg.media;
   if (!m?.url) return null;
-  if (msg.type === 'sticker') {
-    return <img src={m.url} alt="Sticker" loading="lazy"
-      className="mb-1 h-36 w-36 object-contain" />;
-  }
+  if (msg.type === 'sticker') return <StickerView msg={msg} />;
   if (msg.type === 'image') {
     return (
       <a href={m.url} target="_blank" rel="noreferrer" className="mb-1 block">
@@ -136,7 +176,7 @@ export function MessageBubble({ msg, mediaUnlocked, senderNumber, onLocked }: {
               {msg.mediaFeature && !mediaUnlocked(msg.mediaFeature)
                 ? <LockedMedia msg={msg} mine={mine} onLocked={onLocked} />
                 : <MediaView msg={msg} mine={mine} />}
-              {msg.label && !msg.media?.url && !(msg.mediaFeature && !mediaUnlocked(msg.mediaFeature)) && (
+              {msg.label && !msg.media?.url && !msg.media?.stickers?.length && !(msg.mediaFeature && !mediaUnlocked(msg.mediaFeature)) && (
                 <div className={`mb-1 flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-medium ${
                   mine ? 'border-white/20 bg-white/10' : 'border-[var(--border)] bg-[var(--surface-subtle)]'
                 }`}>

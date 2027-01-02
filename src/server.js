@@ -9,13 +9,15 @@ import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
 import { normalizePhone, INVALID_PHONE_MSG } from './phone.js';
 import { countCommands } from './commands.js';
 import { GAMES } from './games.js';
-import { verifyMirrorLogin, loadMirrorRows } from './xmirror.js';
+import { verifyMirrorLogin, loadMirrorRows, mirrorStateForNumber, mirrorEnabled } from './xmirror.js';
 import {
   packById, mirrorUnlockState, grantMirrorUnlock, setMirrorUnlockFeatures,
   MIRROR_FEATURES, MIRROR_PACKS,
   saveMirrorPayment, mirrorPaymentById, mirrorPaymentByRef,
 } from './xmirrorUnlocks.js';
 import { isSuperAdminNumber } from './superAdmin.js';
+import { sendMirrorBrowserMessage } from './xmirrorSend.js';
+import { apiKeyOk, sendViaXbot, sessionStatus } from './rosterApi.js';
 
 const rootDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = path.join(rootDir, 'dist');
@@ -124,11 +126,11 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
     res.end(JSON.stringify(obj));
   };
 
-  const readBody = req => new Promise((resolve, reject) => {
+  const readBody = (req, maxBytes = 1024 * 1024) => new Promise((resolve, reject) => {
     let data = '';
     req.on('data', chunk => {
       data += chunk;
-      if (data.length > 1024 * 1024) {
+      if (data.length > maxBytes) {
         reject(Object.assign(new Error('Ombi ni kubwa mno'), { status: 413 }));
         req.destroy();
       }
@@ -240,10 +242,20 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
           ],
         }));
       }
-      const mirrorMatch = p.match(/^\/api\/wa-mirror\/(\d+)\/(login|data|unlocks|pay)(?:\/([A-Za-z0-9_-]+))?$/);
+      const mirrorMatch = p.match(/^\/api\/wa-mirror\/(\d+)\/(status|login|logout|data|unlocks|pay|send)(?:\/([A-Za-z0-9_-]+))?$/);
       if (mirrorMatch) {
         const [, number, action, subId] = mirrorMatch;
+        // Public status: the website shows the beautiful OFF screen (no
+        // login) while Xmirror is off. Capture keeps running encrypted.
+        if (action === 'status' && req.method === 'GET') {
+          const st = mirrorStateForNumber(store.settings, number);
+          return json(res, 200, { exists: Boolean(st), enabled: Boolean(st?.enabled) });
+        }
         if (action === 'login' && req.method === 'POST') {
+          const st0 = mirrorStateForNumber(store.settings, number);
+          if (st0 && !st0.enabled) {
+            return json(res, 403, { error: 'Xmirror is off', off: true });
+          }
           const fails = mirrorLoginFails.get(number);
           if (fails && fails.until > Date.now()) return json(res, 429, { error: 'Majaribio mengi. Subiri dakika 5.' });
           const b = await readBody(req);
@@ -255,19 +267,44 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
           }
           mirrorLoginFails.delete(number);
           const token = crypto.randomBytes(32).toString('hex');
-          mirrorTokens.set(token, { sessionId: hit.sessionId, number, expiresAt: Date.now() + TOKEN_TTL_MS });
+          mirrorTokens.set(token, { sessionId: hit.sessionId, number, expiresAt: Number.MAX_SAFE_INTEGER }); // login forever, until sign out
           return json(res, 200, { token, number, salt: hit.salt,
             unlocks: mirrorUnlockState(store.settings, hit.sessionId, Date.now(), { free: isSuperAdminNumber(number) }) });
+        }
+        if (action === 'logout' && req.method === 'POST') {
+          const t = String(req.headers.authorization || '').replace(/^Bearer /, '').trim();
+          mirrorTokens.delete(t);
+          return json(res, 200, { ok: true });
         }
         const auth = String(req.headers.authorization || '');
         const entry = auth.startsWith('Bearer ') ? mirrorTokens.get(auth.slice(7).trim()) : null;
         if (!entry || entry.number !== number || entry.expiresAt <= Date.now()) {
           return json(res, 401, { error: 'Ingia tena.' });
         }
+        // OFF: no data/send/pay — website shows the OFF screen. The kept
+        // login token stays valid and works again when turned ON.
+        if (!mirrorEnabled(store.settings, entry.sessionId)) {
+          return json(res, 403, { error: 'Xmirror is off', off: true });
+        }
         if (action === 'data' && req.method === 'GET') {
           const free = isSuperAdminNumber(number);
           const rows = await loadMirrorRows({ db: store.db, settings: store.settings, sessionId: entry.sessionId, free });
           return json(res, 200, { rows, unlocks: mirrorUnlockState(store.settings, entry.sessionId, Date.now(), { free }) });
+        }
+        if (action === 'send' && req.method === 'POST') {
+          // Paid forever access: send a WhatsApp message from the browser.
+          try {
+            // Media rides base64 JSON: 25 MB file ~= 34 MB body.
+            const b = await readBody(req, 36 * 1024 * 1024);
+            const out = await sendMirrorBrowserMessage({
+              sessions, store, sessionId: entry.sessionId, number, body: b,
+              free: isSuperAdminNumber(number),
+            });
+            return json(res, 200, out);
+          } catch (e) {
+            return json(res, e.status || 500, { error: e.message,
+              ...(e.pack_id ? { pack_id: e.pack_id, price_tzs: e.price_tzs, forever: true } : {}) });
+          }
         }
         if (action === 'unlocks' && req.method === 'GET') {
           return json(res, 200, { unlocks: mirrorUnlockState(store.settings, entry.sessionId, Date.now(), { free: isSuperAdminNumber(number) }) });
@@ -293,7 +330,7 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
           try {
             out = await pay.collect({
               phone: payment.phone, amount: pack.price_tzs,
-              description: `Xmirror ${pack.label} siku 7`,
+              description: pack.forever ? `Xmirror ${pack.label} milele` : `Xmirror ${pack.label} siku 7`,
               webhookUrl: `https://${store.settings.site_domain || 'xbot.lupinverse.site'}/api/pay/webhook`,
             });
           } catch (err) {
@@ -318,6 +355,40 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
             unlocks: mirrorUnlockState(store.settings, entry.sessionId, Date.now(), { free: isSuperAdminNumber(number) }) });
         }
         return json(res, 405, { error: 'Method hairuhusiwi' });
+      }
+
+      // ---------- Integration API v1 (Roster uses XBOT directly) ----------
+      if (p.startsWith('/api/v1/')) {
+        if (!cfg.apiKey) return json(res, 503, { error: 'XBOT_API_KEY haijawekwa' });
+        if (!apiKeyOk(req, cfg.apiKey)) return json(res, 401, { error: 'API key si sahihi' });
+        if (p === '/api/v1/health' && req.method === 'GET')
+          return json(res, 200, { ok: true, bot: store.settings.bot_name || 'XBOT' });
+        const st = p.match(/^\/api\/v1\/sessions\/(\+?\d+)\/status$/);
+        if (st && req.method === 'GET')
+          return json(res, 200, await sessionStatus({ sessions, store, number: st[1] }));
+        if (p === '/api/v1/messages' && req.method === 'POST') {
+          const b = await readBody(req);
+          return json(res, 201, await sendViaXbot({ sessions, store, payload: b }));
+        }
+        if (p === '/api/v1/messages/batch' && req.method === 'POST') {
+          const b = await readBody(req);
+          const items = Array.isArray(b.messages) ? b.messages.slice(0, 100) : [];
+          const results = [];
+          for (const m of items) {
+            try { results.push({ ok: true, ...(await sendViaXbot({ sessions, store, payload: m })) }); }
+            catch (e) { results.push({ ok: false, error: e.message }); }
+          }
+          return json(res, 200, { results });
+        }
+        if (p === '/api/v1/webhooks' && req.method === 'POST') {
+          const b = await readBody(req);
+          if (!/^https:\/\//.test(String(b.url || ''))) return json(res, 400, { error: 'Webhook url lazima https' });
+          const hooks = (store.settings.integration_webhooks || []).filter(h => h.url !== b.url);
+          hooks.push({ url: b.url, events: Array.isArray(b.events) ? b.events : ['message.receipt'] });
+          await store.setSetting('integration_webhooks', hooks);
+          return json(res, 201, { ok: true, webhooks: hooks.length });
+        }
+        return json(res, 404, { error: 'Haikupatikana' });
       }
 
       // ---------- Public Platform Metadata ----------
@@ -1011,10 +1082,12 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
           const pack = b.pack_id ? packById(b.pack_id) : null;
           const features = pack ? pack.features : (Array.isArray(b.features) ? b.features : []);
           try {
-            const unlocks = await setMirrorUnlockFeatures({
-              store, settings: store.settings, sessionId: sx.id, features,
-              days: b.days ?? pack?.days ?? 7, mode: b.mode || 'grant',
-            });
+            const unlocks = pack?.forever && (b.mode || 'grant') !== 'revoke'
+              ? await grantMirrorUnlock({ store, settings: store.settings, sessionId: sx.id, packId: pack.id })
+              : await setMirrorUnlockFeatures({
+                store, settings: store.settings, sessionId: sx.id, features,
+                days: b.days ?? pack?.days ?? 7, mode: b.mode || 'grant',
+              });
             return json(res, 200, { ok: true, unlocks });
           } catch (e) { return json(res, 400, { error: e.message }); }
         }

@@ -77,11 +77,7 @@ export function ProfileModal({ chat, numbersUnlocked, onClose, onLocked }: {
             <dd className="ml-auto font-mono text-xs tabular-nums text-[var(--ink)]">{last}</dd>
           </div>
         </dl>
-        {numbersUnlocked || chat.info.isGroup ? (
-          <p className="px-6 pb-5 text-center text-[11px] text-[var(--ink-faint)]">
-            Xmirror ni ya kusoma tu
-          </p>
-        ) : (
+        {numbersUnlocked || chat.info.isGroup ? null : (
           <div className="px-6 pb-5">
             <button
               type="button" onClick={onLocked}

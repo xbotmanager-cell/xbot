@@ -19,16 +19,21 @@ export interface MirrorMedia {
   mime: string | null;
   fileName: string | null;
   seconds: number | null;
+  stickerKind?: 'normal' | 'animated' | 'sound' | 'lottie' | 'pack' | null;
+  soundUrl?: string | null;
+  stickers?: string[];
+  packName?: string | null;
 }
 
 export type MirrorFeature =
-  | 'numbers' | 'video' | 'audio' | 'sticker' | 'image' | 'document' | 'groups' | 'calls';
+  | 'numbers' | 'video' | 'audio' | 'sticker' | 'image' | 'document' | 'groups' | 'calls' | 'send';
 
 export interface MirrorPack {
   id: string;
   label: string;
   price_tzs: number;
-  days: number;
+  days: number | null;
+  forever?: boolean;
   features: MirrorFeature[];
   blurb: string;
   unlocked: boolean;
@@ -37,7 +42,7 @@ export interface MirrorPack {
 
 export interface MirrorUnlocks {
   free?: boolean;
-  features: Record<MirrorFeature, { unlocked: boolean; expires_at: string | null; free?: boolean }>;
+  features: Record<MirrorFeature, { unlocked: boolean; expires_at: string | null; forever?: boolean; free?: boolean }>;
   packs: MirrorPack[];
 }
 
@@ -96,4 +101,13 @@ export interface MirrorRow {
   kind: string;
   payload: string;
   created_at: string;
+}
+
+export type SendMediaKind = 'image' | 'video' | 'document' | 'sticker' | 'voice';
+export interface SendMedia {
+  kind: SendMediaKind;
+  mime: string;
+  file_name: string;
+  data_b64: string;
+  seconds?: number;
 }
