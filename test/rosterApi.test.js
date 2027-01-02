@@ -35,3 +35,27 @@ test('per-supervisor: no fallback to another number', async () => {
   // supervisor 3 not paired: error, NOT sent via 1 or 2
   await assert.rejects(() => sendViaXbot({ sessions, store, payload: { to: '0712345678', text: 'hi', session_number: '0780000003' } }), /haijaunganishwa/);
 });
+
+test('verification code: boss first, fallback any, copy button, none connected 503', async () => {
+  const sent = [];
+  const mk = (number, id) => ({ status: 'connected', number,
+    sock: { sendMessage: async (jid, content) => { sent.push({ number, content }); return { key: { id } }; } } });
+  const store = { settings: {}, db: { select: async () => [] }, setSetting: async (k, v) => { store.settings[k] = v; } };
+  const payload = { to: '0712345678', text: 'Code: 123456', copy_code: '123456', sender_priority: 'admin_first' };
+  // boss connected (not first in map) -> boss sends, with copy button
+  let sessions = { live: new Map([['s1', mk('255780000001', 'A')], ['boss', mk('255780470905', 'BOSS')]]) };
+  let r = await sendViaXbot({ sessions, store, payload });
+  assert.equal(r.session_number, '255780470905');
+  assert.equal(sent[0].content.interactive.nativeFlow.buttons[0].type, 'cta_copy');
+  assert.equal(sent[0].content.interactive.nativeFlow.buttons[0].code, '123456');
+  // boss offline -> any connected session
+  sessions = { live: new Map([['s1', mk('255780000001', 'A')]]) };
+  r = await sendViaXbot({ sessions, store, payload });
+  assert.equal(r.session_number, '255780000001');
+  // none connected -> 503 SESSION_OFFLINE (roster skips, verify later)
+  sessions = { live: new Map() };
+  await assert.rejects(() => sendViaXbot({ sessions, store, payload }),
+    e => e.status === 503 && e.code === 'SESSION_OFFLINE');
+  // normal message still requires session_number (no fallback leak)
+  assert.throws(() => validateSend({ to: '0712345678', text: 'hi', copy_code: '123456' }), /session_number/);
+});

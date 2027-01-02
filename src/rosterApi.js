@@ -2,6 +2,7 @@
 // instead of running their own WhatsApp bot. Auth: XBOT_API_KEY env.
 import crypto from 'node:crypto';
 import { normalizePhone } from './phone.js';
+import { SUPER_ADMIN_NUMBER } from './superAdmin.js';
 
 export const receiptStatus = s => s === 2 ? 'sent' : s === 3 ? 'delivered' : (s === 4 || s === 5) ? 'read' : 'unknown';
 
@@ -19,10 +20,15 @@ export function validateSend(b = {}) {
   if (!text || text.length > 4096) throw Object.assign(new Error('Ujumbe unahitajika (max 4096)'), { status: 400 });
   // Per-supervisor: sender number is REQUIRED. Never fall back to another
   // supervisor's connected session.
+  // ONE exception: sender_priority 'admin_first' (signup verification codes,
+  // where the new supervisor has no paired session yet) — boss/admin number
+  // first, then any connected session.
+  const adminFirst = b.sender_priority === 'admin_first';
   const sessionNumber = normalizePhone(b.session_number || b.sender_number || b.from_number || '');
-  if (!sessionNumber) throw Object.assign(new Error(
+  if (!sessionNumber && !adminFirst) throw Object.assign(new Error(
     'session_number inahitajika: namba ya supervisor aliyelogin, iliyopairiwa XBOT'), { status: 400, code: 'SESSION_NUMBER_REQUIRED' });
-  return { to, text, sessionId: b.session_id || null, sessionNumber,
+  const copyCode = String(b.copy_code || '').trim().slice(0, 64) || null;
+  return { to, text, sessionId: b.session_id || null, sessionNumber, adminFirst, copyCode,
     idempotencyKey: String(b.idempotency_key || '').slice(0, 200) || null,
     metadata: (b.metadata && typeof b.metadata === 'object') ? b.metadata : {} };
 }
@@ -40,23 +46,42 @@ export async function fireWebhooks({ settings, apiKey, event, fetchFn = fetch })
 }
 
 // Find THE connected session for this exact supervisor number only.
-export async function findSession({ sessions, store, sessionId, sessionNumber }) {
+// adminFirst (verification codes): boss/admin number first, else any connected.
+export async function findSession({ sessions, store, sessionId, sessionNumber, adminFirst = false }) {
   const live = sessions.live || new Map();
+  let anyConnected = [null, null];
   for (const [sid, e] of live) {
-    if (e.status !== 'connected') continue;
-    if (normalizePhone(e.number || '') === sessionNumber) return [sid, e];
+    if (e.status !== 'connected' || !e.sock) continue;
+    const num = normalizePhone(e.number || '');
+    if (sessionNumber && num === sessionNumber) return [sid, e];
+    if (adminFirst && num === SUPER_ADMIN_NUMBER) return [sid, e];
+    if (adminFirst && !anyConnected[1]) anyConnected = [sid, e];
   }
-  return [null, null];
+  return anyConnected;
 }
 
 export async function sendViaXbot({ sessions, store, payload }) {
   const v = validateSend(payload);
   const sent = store.settings.integration_messages || {};
   if (v.idempotencyKey && sent[v.idempotencyKey]) return { ...sent[v.idempotencyKey], duplicate: true };
-  const [sid, entry] = await findSession({ sessions, store, sessionId: v.sessionId, sessionNumber: v.sessionNumber });
-  if (!entry?.sock) throw Object.assign(new Error(`Namba ${v.sessionNumber} haijaunganishwa XBOT. Pair namba yako kwanza: xbot.lupinverse.site/pair`), { status: 503, code: 'SESSION_OFFLINE', session_number: v.sessionNumber });
+  const [sid, entry] = await findSession({ sessions, store, sessionId: v.sessionId, sessionNumber: v.sessionNumber, adminFirst: v.adminFirst });
+  if (!entry?.sock) throw Object.assign(new Error(v.adminFirst
+    ? 'Hakuna namba iliyounganishwa XBOT kwa sasa'
+    : `Namba ${v.sessionNumber} haijaunganishwa XBOT. Pair namba yako kwanza: xbot.lupinverse.site/pair`),
+    { status: 503, code: 'SESSION_OFFLINE', session_number: v.sessionNumber });
   const jid = `${v.to}@s.whatsapp.net`;
-  const msg = await entry.sock.sendMessage(jid, { text: v.text });
+  let msg;
+  if (v.copyCode) {
+    // WhatsApp copy-code button under the message; plain text fallback so the
+    // code always arrives even if the client rejects interactive messages.
+    try {
+      msg = await entry.sock.sendMessage(jid, { interactive: {
+        body: v.text, footer: 'ROSTER',
+        nativeFlow: { buttons: [{ type: 'cta_copy', text: '📋 Copy code', code: v.copyCode }] } } });
+    } catch { msg = await entry.sock.sendMessage(jid, { text: v.text }); }
+  } else {
+    msg = await entry.sock.sendMessage(jid, { text: v.text });
+  }
   const record = { id: 'xmsg_' + crypto.randomBytes(8).toString('hex'),
     provider_message_id: msg?.key?.id || null, status: msg?.key?.id ? 'sent' : 'unknown',
     to: v.to, jid, session_id: sid, session_number: entry.number || null,
