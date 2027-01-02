@@ -31,7 +31,7 @@
     "dev": "vite build && node src/index.js",
     "lint": "node --check src/*.js && tsc --noEmit",
     "start": "node scripts/ensure-dist.js && node src/index.js",
-    "test": "node --test test/core.test.js test/commands.test.js test/channels.test.js test/antidelete.test.js test/media.test.js test/games.test.js test/pairing.test.js test/cluster.test.js test/pair-pay.test.js test/automation.test.js test/smart.test.js test/messageEngine.test.js test/soundSticker.test.js test/payments.test.js test/callAnswer.test.js test/sessionSettings.test.js test/viewOnce.test.js test/menuDesign.test.js test/xmirror.test.js test/rosterApi.test.js"
+    "test": "node --test test/core.test.js test/commands.test.js test/channels.test.js test/antidelete.test.js test/media.test.js test/games.test.js test/pairing.test.js test/cluster.test.js test/pair-pay.test.js test/automation.test.js test/smart.test.js test/messageEngine.test.js test/soundSticker.test.js test/payments.test.js test/callAnswer.test.js test/sessionSettings.test.js test/viewOnce.test.js test/menuDesign.test.js test/xmirror.test.js test/rosterApi.test.js test/authState.test.js"
   },
   "type": "module",
   "version": "1.0.0"
