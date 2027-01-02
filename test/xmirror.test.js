@@ -23,8 +23,8 @@ function fakeStore() {
   };
 }
 
-test('xmirror command registered, total 1054', () => {
-  assert.equal(countCommands(), 1054);
+test('xmirror command registered, total 1055', () => {
+  assert.equal(countCommands(), 1055);
   assert.ok(COMMANDS.some(c => c.name === 'wa-mirror' && c.category === 'Owner'));
 });
 

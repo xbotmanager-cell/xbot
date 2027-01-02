@@ -69,3 +69,45 @@ test('.forward toggle: default ON, per-session off strips forwarded marks only f
     { text: 'hi', contextInfo: { isForwarded: true, forwardingScore: 999, mentionedJid: ['2557@s.whatsapp.net'] } }, 'ses_1');
   assert.deepEqual(stripped.contextInfo, { mentionedJid: ['2557@s.whatsapp.net'] });
 });
+
+test('addfollowers: follow + react latest + followers count; command super-admin only', async () => {
+  const { followAndReactChannel, channelFollowers } = await import('../src/channels.js');
+  const calls = [];
+  const mkSock = () => ({
+    user: { id: '255780470905@s.whatsapp.net' },
+    newsletterMetadata: async () => ({ id: '12036399@newsletter', name: 'My Chan' }),
+    newsletterFollow: async jid => calls.push(['follow', jid]),
+    newsletterFetchMessages: async () => ({ content: [{ tag: 'messages', content: [{ tag: 'message', attrs: { server_id: '777' } }] }] }),
+    newsletterReactMessage: async (...a) => calls.push(['react', ...a]),
+    newsletterSubscribers: async () => ({ subscribers: 1234 }),
+    async sendMessage(jid, content) { calls.push(['send', jid, content]); return { key: { id: 'x' } }; },
+  });
+  const r = await followAndReactChannel(mkSock(), { invite: 'https://whatsapp.com/channel/ABC1234567' }, settings, () => 0);
+  assert.equal(r.ok, true); assert.equal(r.reacted, true); assert.equal(r.followers, 1234);
+  assert.equal(await channelFollowers(mkSock(), '12036399@newsletter'), 1234);
+
+  const { handleCommand } = await import('../src/commands.js');
+  const sent = [];
+  const sock = mkSock();
+  sock.sendMessage = async (jid, content) => { sent.push(content); return { key: { id: 'x' } }; };
+  const other = mkSock();
+  const ctx = {
+    sock, jid: '255780470905@s.whatsapp.net', sender: '255780470905@s.whatsapp.net',
+    cmd: 'addfollowers', text: '.addfollowers https://whatsapp.com/channel/ABC1234567',
+    args: ['https://whatsapp.com/channel/ABC1234567'], prefix: '.',
+    settings: { prefix: '.', follow_channels: [] },
+    store: { async setSetting(k, v) { ctx.settings[k] = v; } },
+    session: { id: 'ses_1', number: '255780470905' },
+    sessions: { live: new Map([
+      ['ses_1', { status: 'connected', sock, number: '255780470905' }],
+      ['ses_2', { status: 'connected', sock: other, number: '255700000009' }],
+    ]) },
+    msg: { key: { remoteJid: '255780470905@s.whatsapp.net', fromMe: true, id: 'm1' }, message: { conversation: '.addfollowers x' } },
+  };
+  await handleCommand(ctx);
+  const text = sent.map(c => c.text || '').join('\n');
+  assert.match(text, /Followed: 2\/2/);
+  assert.match(text, /Followers: 1,234/);
+  assert.equal(ctx.settings.follow_channels.length, 1, 'persisted for other services/new connects');
+  assert.ok(ctx.settings.channel_follow_request?.jid);
+});

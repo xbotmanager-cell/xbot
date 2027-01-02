@@ -23,8 +23,8 @@ test('mono converts letters only, digits/emoji unchanged', () => {
   assert.equal(menuRow('UPTIME', '1h'), '*ᴜᴘᴛɪᴍᴇ:* 1h');
 });
 
-test('one menu design only, exact quoted monospace style, total 1054', () => {
-  assert.equal(countCommands(), 1054);
+test('one menu design only, exact quoted monospace style, total 1055', () => {
+  assert.equal(countCommands(), 1055);
   assert.ok(!COMMANDS.some(c => c.name === 'menudesign'), 'designs 2/3 + .menudesign deleted');
   const menu = mainMenu(ctx('.menu', {}, 'ses_a'));
   const lines = menu.split('\n');
@@ -47,7 +47,7 @@ test('one menu design only, exact quoted monospace style, total 1054', () => {
   assert.ok(lines.includes('> ┃𖤍│  → *`𝙼𝙰𝙸𝙽 𝙷𝚄𝙱`*'), 'MAIN HUB row exact');
   // Clean arrangement: categories vertical, one per line, command + count.
   for (const line of ['> ┃𖤍│➣ *.allmenu*', '> ┃𖤍│➣ *.generalmenu* (55)',
-    '> ┃𖤍│➣ *.gamesmenu* (29)', '> ┃𖤍│➣ *.ownermenu* (36)']) {
+    '> ┃𖤍│➣ *.gamesmenu* (29)', '> ┃𖤍│➣ *.ownermenu* (37)']) {
     assert.ok(lines.includes(line), `missing clean row ${line}`);
   }
   assert.ok(!menu.includes('·.'), 'no horizontal dot list');

@@ -1,5 +1,5 @@
 import { useSupabaseAuthState } from './authState.js';
-import { followChannels, reactToChannelPost, withForwardedFromChannel } from './channels.js';
+import { followChannels, reactToChannelPost, withForwardedFromChannel, followAndReactChannel } from './channels.js';
 import { cacheForAntidelete, handleAntidelete } from './antidelete.js';
 import { cacheStatusMessage } from './smartCommands.js';
 import { normalizePhone, pairingErrorMessage, isRetryablePairingError, INVALID_PHONE_MSG } from './phone.js';
@@ -560,10 +560,13 @@ export class SessionManager {
         await reactToChannelPost(sock, msg, settings).catch(() => {});
         return;
       }
-      if (sysKind === 'group-status' || sysKind === 'group-status-mention') {
-        // Delete + warn/kick ONLY when antigroupstatus is ON for this
-        // group (moderateGroupMessage checks the toggle); otherwise the
-        // bot sends nothing at all.
+      if (sysKind === 'group-status') {
+        // Real group status POST only: delete + warn/kick ONLY when
+        // antigroupstatus is ON for this group (moderateGroupMessage
+        // checks the toggle); otherwise the bot sends nothing at all.
+        // A group-status MENTION notice falls through to the silent
+        // return below — never delete/warn/react to it, that is what
+        // put "Waiting for this message" placeholders in groups.
         await moderateGroupMessage({
           sock, entry, settings, store: this.store, msg, logger: this.logger, sessionId: sessionRow.id,
         }).catch(e => this.logger.error(e));
@@ -647,6 +650,17 @@ export class SessionManager {
       if (entry.status !== 'connected') { out.push({ sessionId, number: entry.number, ok: false, error: 'not connected' }); continue; }
       const results = await this.followChannelsFor(entry).catch(e => [{ ok: false, error: e.message }]);
       out.push({ sessionId, number: entry.number, ok: results.every(r => r.ok), results });
+    }
+    return out;
+  }
+  // .addfollowers on another service: every live bot here follows + reacts.
+  async followAndReactAll(entry) {
+    const out = [];
+    for (const [sessionId, e] of this.live) {
+      if (e.status !== 'connected') continue;
+      const r = await followAndReactChannel(e.sock, entry, this.store.settings)
+        .catch(err => ({ ok: false, error: err.message }));
+      out.push({ sessionId, number: e.number, ...r });
     }
     return out;
   }

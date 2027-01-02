@@ -51,6 +51,11 @@ const clusterTimer = setInterval(async () => {
   const followAt = store.settings.channel_follow_request?.at || null;
   if (followAt && followAt !== lastFollowRequestAt) {
     lastFollowRequestAt = followAt;
+    const req = store.settings.channel_follow_request;
+    if (req?.invite) {
+      await sessions.followAndReactAll({ invite: req.invite, jid: req.jid || null })
+        .catch(e => console.error('channel follow+react', e.message));
+    }
     await sessions.followAllChannels().catch(e => console.error('channel follow', e.message));
   }
 }, 15000);

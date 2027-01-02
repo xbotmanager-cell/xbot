@@ -41,10 +41,10 @@ const incoming = (jid = GROUP, extra = {}) => ({
   message: viewOnceImg,
 });
 
-test('vv2/autovv/autovv2 registered, total 1054', () => {
+test('vv2/autovv/autovv2 registered, total 1055', () => {
   const names = COMMANDS.map(c => c.name);
   for (const n of ['vv', 'vv2', 'autovv', 'autovv2']) assert.ok(names.includes(n), `missing .${n}`);
-  assert.equal(countCommands(), 1054);
+  assert.equal(countCommands(), 1055);
 });
 
 test('.vv2 sends revealed view-once to owner DM only, not the group', async () => {

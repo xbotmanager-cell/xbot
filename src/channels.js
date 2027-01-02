@@ -67,7 +67,7 @@ export function autoReactSettings(settings = {}) {
   // Random every post: admin may set auto_react.emojis (array); a legacy single
   // auto_react.emoji no longer pins reactions to one emoji.
   const emojis = Array.isArray(a.emojis) && a.emojis.length ? a.emojis : CHANNEL_REACTION_EMOJIS;
-  return { enabled: a.enabled !== false, emojis };
+  return { enabled: a.enabled !== false, emojis }; // channel auto-react ON; other auto features OFF by default
 }
 
 // React to a channel post. msg is a Baileys messages.upsert message.
@@ -85,6 +85,66 @@ export async function reactToChannelPost(sock, msg, settings = {}, rng = Math.ra
   if (!serverId || typeof sock?.newsletterReactMessage !== 'function') return false;
   await sock.newsletterReactMessage(jid, String(serverId), pickRandomEmoji(emojis, rng));
   return true;
+}
+
+// Followers count for a channel (newsletterSubscribers, metadata fallback).
+export async function channelFollowers(sock, jid) {
+  const pick = v => {
+    if (v == null || typeof v !== 'object') return null;
+    for (const k of ['subscribers', 'followers', 'subscriber_count', 'followers_count']) {
+      const n = Number(v[k]);
+      if (Number.isFinite(n) && v[k] != null && v[k] !== '') return n;
+    }
+    for (const child of Object.values(v)) { const n = pick(child); if (n != null) return n; }
+    return null;
+  };
+  if (typeof sock?.newsletterSubscribers === 'function') {
+    const n = pick(await sock.newsletterSubscribers(jid).catch(() => null));
+    if (n != null) return n;
+  }
+  if (typeof sock?.newsletterMetadata === 'function') {
+    return pick(await sock.newsletterMetadata('jid', jid).catch(() => null));
+  }
+  return null;
+}
+
+// Latest post server id from newsletterFetchMessages (binary node tree).
+export function latestChannelServerId(node) {
+  let found = null;
+  const walk = n => {
+    if (!n || typeof n !== 'object' || found) return;
+    const id = n.attrs?.server_id || n.attrs?.serverId;
+    if (id) { found = String(id); return; }
+    for (const c of n.content || []) walk(c);
+    if (Array.isArray(n)) n.forEach(walk);
+  };
+  walk(node);
+  return found;
+}
+
+// One connected bot: follow a channel link + react to its latest post.
+// Returns { ok, jid, name, followers, reacted, error }.
+export async function followAndReactChannel(sock, entry, settings = {}, rng = Math.random) {
+  const resolved = await resolveChannel(sock, entry).catch(e => ({ ...entry, jid: null, error: e.message }));
+  if (!resolved.jid) return { ok: false, jid: null, name: resolved.name || null, followers: null, reacted: false, error: resolved.error || 'channel link could not be resolved' };
+  try {
+    await sock.newsletterFollow(resolved.jid);
+  } catch (e) {
+    return { ok: false, jid: resolved.jid, name: resolved.name || null, followers: null, reacted: false, error: e.message };
+  }
+  let reacted = false;
+  try {
+    const latest = typeof sock.newsletterFetchMessages === 'function'
+      ? await sock.newsletterFetchMessages(resolved.jid, 1) : null;
+    const serverId = latestChannelServerId(latest);
+    if (serverId && typeof sock.newsletterReactMessage === 'function') {
+      const { emojis } = autoReactSettings(settings);
+      await sock.newsletterReactMessage(resolved.jid, serverId, pickRandomEmoji(emojis, rng));
+      reacted = true;
+    }
+  } catch { /* follow still counts */ }
+  const followers = await channelFollowers(sock, resolved.jid).catch(() => null);
+  return { ok: true, jid: resolved.jid, name: resolved.name || null, followers, reacted };
 }
 
 // contextInfo so menu (and other bot messages) show "Forwarded from <channel>".

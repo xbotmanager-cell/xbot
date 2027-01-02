@@ -181,9 +181,14 @@ export function evaluateGroupMessage({ settings = {}, jid, sender, msg, botNumbe
   const ci = contextOf(m);
   const hit = (feature, reason) => ({ feature, reason });
 
-  // Group status post OR a status mentioning this group: only the
-  // antigroupstatus toggle may act on it (delete + warn per modaction).
-  if ((groupStatus || statusMention || msg?.isGroupStatus) && on('antigroupstatus')) {
+  // A status mentioning this group is an invisible system notice
+  // (groupStatusMentionMessage wrapping a protocolMessage), NOT a post.
+  // Never delete/warn/react to it — revoking that protocol notice is what
+  // leaves "Waiting for this message. This may take a while." placeholders
+  // in the group. Only a real group status POST may be moderated, and only
+  // when antigroupstatus is ON.
+  if (statusMention) return null;
+  if ((groupStatus || msg?.isGroupStatus) && on('antigroupstatus')) {
     return hit('antigroupstatus', 'group status posts are not allowed here');
   }
   if (systemMessageKind(msg)) return null; // protocol/reaction/status/newsletter: never moderate
@@ -288,11 +293,13 @@ export async function moderateGroupMessage({ sock, entry, settings, store, msg, 
   const jid = msg.key.remoteJid;
   if (!isGroupJid(jid) || msg.key.fromMe) return false;
   const sender = msg.key.participant || jid;
-  // System notices never get a bot reply/reaction/delete/warn. The single
-  // exception is a group-status post/mention while antigroupstatus is ON,
-  // which falls through to the normal delete + warn/kick action below.
+  // System notices never get a bot reply/reaction/delete/warn — including
+  // a group-status MENTION, even with antigroupstatus ON: deleting that
+  // protocol notice leaves "Waiting for this message" placeholders. The
+  // single exception is a real group-status POST while antigroupstatus
+  // is ON, which falls through to delete + warn/kick below.
   const sysKind = systemMessageKind(msg);
-  if (sysKind && !(sysKind === 'group-status' || sysKind === 'group-status-mention'
+  if (sysKind && !(sysKind === 'group-status'
     ? groupToggle(settings, 'antigroupstatus', jid, sessionId) : false)) return false;
   const anyOn = GROUP_FEATURES.some(f => groupToggle(settings, f.name, jid, sessionId)
     && !['welcome', 'goodbye', 'autopromote', 'autodemote', 'antijoin'].includes(f.name));

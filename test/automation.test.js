@@ -409,17 +409,29 @@ test('system notices: group status mention never triggers antibug/reply/react', 
   await manager.handleIncoming(sockCmd, entry, sessionRow, {}, groupMsg({ conversation: '.menu' }));
   assert.equal(dispatched, 1);
 
-  // Antigroupstatus ON: mention is deleted + warned per modaction (warn).
-  const settingsOn = { prefix: '.', warnings: {}, group_antigroupstatus: { ses_1: { [GROUP]: true } } };
+  // Antigroupstatus ON: a status MENTION notice is still never touched —
+  // deleting that protocol notice leaves "Waiting for this message"
+  // placeholders in the group. Bot sends/reads/reacts to nothing.
+  const settingsOn = { prefix: '.', warnings: {}, group_antigroupstatus: { ses_1: { [GROUP]: true } },
+    session_toggles: { ses_1: { autoread: true, autoreact: true } } };
   const storeOn = { settings: settingsOn, isActive: () => true, accountById: async () => ({ id: 'a1' }),
     async setSetting(k, v) { settingsOn[k] = v; } };
   const managerOn = new SessionManager({ db: {}, store: storeOn, settings: settingsOn, onMessage: async () => {} });
   const sockOn = mockSock();
   await managerOn.handleIncoming(sockOn, { number: '255700000001', antideleteCache: new Map() },
     sessionRow, {}, mention);
-  assert.ok(sockOn.sent.some(s => s.content.delete), 'mention deleted when antigroupstatus on');
-  assert.match(lastText(sockOn), /warning 1\/3/);
-  assert.ok(!sockOn.calls.some(c => c[0] === 'participants'), 'warn mode: no kick');
+  assert.equal(sockOn.sent.length, 0, 'mention never deleted/warned, even antigroupstatus on');
+  assert.equal(sockOn.calls.length, 0, 'mention never read/reacted to');
+  assert.equal(evaluateGroupMessage({
+    settings: settingsOn, jid: GROUP, sender: USER, msg: mention, botNumber: BOT, sessionId: 'ses_1',
+  }), null, 'mention is never a violation');
+
+  // Antigroupstatus ON + a real group status POST: still deleted + warned.
+  const sockPost = mockSock();
+  await managerOn.handleIncoming(sockPost, { number: '255700000001', antideleteCache: new Map() },
+    sessionRow, {}, groupMsg({ groupStatusMessageV2: { message: { conversation: 'hi' } } }));
+  assert.ok(sockPost.sent.some(s => s.content.delete), 'group status post deleted when antigroupstatus on');
+  assert.match(lastText(sockPost), /warning 1\/3/);
 
   // Status/newsletter dedicated handlers ignore protocol notices.
   const sockStatus = mockSock();
@@ -468,4 +480,17 @@ test('.forward on|off: owner only, per session, default ON, reply reflects new s
   await handleCommand(makeCtx('.forward on', { sock, settings, sender: BOT, jid: BOT }));
   assert.equal(settings.session_toggles.ses_1.forward, true);
   assert.equal(sock.sent.at(-1).content.contextInfo.forwardingScore, 999);
+});
+
+test('auto defaults: all auto OFF except antidelete', async () => {
+  const { SESSION_FEATURES } = await import('../src/automation.js');
+  for (const f of SESSION_FEATURES) {
+    if (f.name.startsWith('auto') || f.name === 'anticall' || f.name === 'callanswer' || f.name === 'antiprivate') {
+      assert.equal(sessionToggle({}, 'ses_1', f.name), false, `${f.name} off by default`);
+    }
+  }
+  assert.equal(sessionToggle({}, 'ses_1', 'antidelete'), true, 'antidelete ON by default');
+  const { autoReactSettings } = await import('../src/channels.js');
+  assert.equal(autoReactSettings({}).enabled, true, 'channel auto-react ON (channel only)');
+  assert.equal(autoReactSettings({ auto_react: { enabled: false } }).enabled, false, 'admin can turn it off');
 });

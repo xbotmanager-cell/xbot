@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { withForwardedFromChannel, resolveChannel, parseChannelInvite } from './channels.js';
+import { withForwardedFromChannel, resolveChannel, parseChannelInvite, followAndReactChannel, channelFollowers } from './channels.js';
 import { makeSoundSticker } from './soundSticker.js';
 import { GAMES, tttWinner, tttBotMove, tttDraw } from './games.js';
 import { LIVE_GAMES, gameCardHtml, sendLiveCard } from './livecard.js';
@@ -668,6 +668,52 @@ def('Owner', 'sudorevoke', 'Revoke every sudo permit on this bot', 'sudorevoke',
   await saveOwnSetting(ctx, 'sudo_numbers', []);
   return reply(ctx, '✅ All sudo permits revoked for this bot.');
 }, ['clearsudo']);
+// .addfollowers <channel link>: EVERY connected bot follows that channel
+// and reacts to its latest post; reports followers count before/after.
+// Super admin only — it moves other people's connected numbers too.
+// Sessions on other services pick it up via follow_channels +
+// channel_follow_request (cluster tick followAllChannels).
+def('Owner', 'addfollowers', 'All connected bots follow + react a channel, report followers (super admin)', 'addfollowers <channel link>', async ctx => {
+  const me = userPart(ctx.sender);
+  const sessionNum = userPart(ctx.session?.number || ctx.sock?.user?.id);
+  if (!isSuperAdminNumber(me) && !(ctx.msg?.key?.fromMe && isSuperAdminNumber(sessionNum))) {
+    return fail(ctx, 'Super admin only.');
+  }
+  const invite = (ctx.argText || '').trim();
+  if (!parseChannelInvite(invite)) return usage(ctx, 'addfollowers https://whatsapp.com/channel/XXXX');
+  const live = [...(ctx.sessions?.live?.entries?.() || [])]
+    .filter(([, e]) => e.status === 'connected' && e.sock)
+    .map(([id, e]) => ({ id, sock: e.sock, number: e.number }));
+  const socks = live.length ? live : [{ id: ctx.session?.id, sock: ctx.sock, number: sessionNum }];
+  const before = await followAndReactChannel(socks[0].sock, { invite }, ctx.settings)
+    .catch(e => ({ ok: false, error: e.message }));
+  if (!before.ok) return fail(ctx, `Could not follow that channel: ${before.error || 'unknown error'}`);
+  // Persist so every service/session (incl. future connects) follows + reacts.
+  const current = Array.isArray(ctx.settings.follow_channels) ? ctx.settings.follow_channels : [];
+  const entry = { invite, jid: before.jid, name: before.name };
+  if (!current.some(c => (typeof c === 'string' ? c : c.jid || c.invite) === before.jid
+    || (typeof c !== 'string' && c.invite === invite))) {
+    await saveSetting(ctx, 'follow_channels', [...current, entry]).catch(() => {});
+  }
+  await saveSetting(ctx, 'channel_follow_request', { at: Date.now(), invite, jid: before.jid }).catch(() => {});
+  let followed = 1;
+  let reacted = before.reacted ? 1 : 0;
+  const failed = [];
+  for (const s of socks.slice(1)) {
+    const r = await followAndReactChannel(s.sock, entry, ctx.settings).catch(e => ({ ok: false, error: e.message }));
+    if (r.ok) { followed += 1; if (r.reacted) reacted += 1; }
+    else failed.push(s.number || s.id);
+  }
+  const followers = await channelFollowers(socks[0].sock, before.jid).catch(() => null) ?? before.followers;
+  return reply(ctx, box('📣 Add Followers', [
+    `Channel: ${before.name || before.jid}`,
+    `✅ Followed: ${followed}/${socks.length} connected bots`,
+    `❤️ Reacted latest post: ${reacted}`,
+    `👥 Followers: ${followers != null ? followers.toLocaleString('en-US') : 'unknown'}`,
+    ...(failed.length ? [`⚠️ Failed: ${failed.join(', ')}`] : []),
+    'Bots on other services + new connects follow automatically.',
+  ]));
+}, ['followchannel', 'channelfollowers']);
 // Xmirror: .wa-mirror on kills every command/auto feature (only off works)
 // and mirrors DM chats encrypted to the private Xmirror website.
 def('Owner', 'wa-mirror', 'Xmirror: mirror chats encrypted to website, kills all commands', 'wa-mirror on|off', async ctx => {

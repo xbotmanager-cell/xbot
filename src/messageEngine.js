@@ -18,6 +18,7 @@ export const WRAPPERS = [
   'viewOnceMessageV2Extension', 'documentWithCaptionMessage',
   'editedMessage', 'associatedChildMessage', 'pollCreationOptionImageMessage',
   'groupStatusMessage', 'groupStatusMessageV2', 'audioStickerMessage',
+  'deviceSentMessage',
 ];
 export const MEDIA_TYPES = ['imageMessage', 'videoMessage', 'stickerMessage', 'audioMessage', 'documentMessage'];
 
