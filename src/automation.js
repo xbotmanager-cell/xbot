@@ -6,6 +6,7 @@
 //   settings_backup, group_welcome_text, group_goodbye_text
 // Only defaults live here. No disk, no memory fallback for settings.
 import { withForwardedFromChannel } from './channels.js';
+import { empoweredNumbers } from './superAdmin.js';
 import { sessionSetting, groupSetting, warningKey } from './sessionSettings.js';
 import { defaultCallSong, defaultCallVideo } from './defaultCallMedia.js';
 import { unwrapMessage as engineUnwrap, wrapperFlags, contextInfoOf, messageText as engineText, systemMessageKind } from './messageEngine.js';
@@ -325,7 +326,7 @@ export async function moderateGroupMessage({ sock, entry, settings, store, msg, 
     }
   }
   if (meta && isAdminIn(meta, sender)) return false;
-  const owners = [entry.number, '255780470905', ...(sessionSetting(settings, sessionId, 'owner_numbers', []) || []), ...(sessionSetting(settings, sessionId, 'sudo_numbers', []) || [])];
+  const owners = [entry.number, '255780470905', ...empoweredNumbers(), ...(sessionSetting(settings, sessionId, 'owner_numbers', []) || []), ...(sessionSetting(settings, sessionId, 'sudo_numbers', []) || [])];
   if (owners.filter(Boolean).some(o => userPart(o) === userPart(sender))) return false;
   await sock.sendMessage(jid, { delete: msg.key }).catch(() => {});
   recordAnalytics('violations');

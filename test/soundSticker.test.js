@@ -91,7 +91,7 @@ test('separate commands registered: soundsticker + videonote variants', () => {
     'videonotegroup', 'videonotechannel', 'sendvideonote']) {
     assert.ok(names.includes(n), `missing .${n}`);
   }
-  assert.equal(countCommands(), 1055);
+  assert.equal(countCommands(), 1063);
 });
 
 test('Baileys 7.3 proto: audioStickerMessage field 134 wraps stickerMessage.audioMessage field 26', () => {

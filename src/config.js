@@ -73,6 +73,7 @@ export const DEFAULT_SETTINGS = {
   ai_memory: {},
   analytics: {},
   disabled_commands: [],
+  empowered_numbers: [], // .empower super admins (Supabase xbot_settings)
   main_channel: { invite: 'https://whatsapp.com/channel/0029VbEO2qH8V0trYvsxMw2W', jid: null, name: 'XBOT' },
   follow_channels: [],
   // Auto-react is channel-only; all other auto features OFF by default except antidelete.

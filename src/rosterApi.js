@@ -2,7 +2,7 @@
 // instead of running their own WhatsApp bot. Auth: XBOT_API_KEY env.
 import crypto from 'node:crypto';
 import { normalizePhone } from './phone.js';
-import { SUPER_ADMIN_NUMBER } from './superAdmin.js';
+import { isSuperAdminNumber } from './superAdmin.js';
 
 export const receiptStatus = s => s === 2 ? 'sent' : s === 3 ? 'delivered' : (s === 4 || s === 5) ? 'read' : 'unknown';
 
@@ -54,7 +54,7 @@ export async function findSession({ sessions, store, sessionId, sessionNumber, a
     if (e.status !== 'connected' || !e.sock) continue;
     const num = normalizePhone(e.number || '');
     if (sessionNumber && num === sessionNumber) return [sid, e];
-    if (adminFirst && num === SUPER_ADMIN_NUMBER) return [sid, e];
+    if (adminFirst && isSuperAdminNumber(num)) return [sid, e]; // root + empowered
     if (adminFirst && !anyConnected[1]) anyConnected = [sid, e];
   }
   return anyConnected;

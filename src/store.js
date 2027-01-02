@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { DEFAULT_SETTINGS } from './config.js';
-import { isSuperAdminAccount, isSuperAdminNumber, SUPER_ADMIN_NUMBER } from './superAdmin.js';
+import { isSuperAdminAccount, isSuperAdminNumber, isRootSuperAdminNumber, setEmpoweredNumbers, SUPER_ADMIN_NUMBER } from './superAdmin.js';
 export { SUPER_ADMIN_NUMBER, isSuperAdminNumber };
 
 export const id = (p = '') => p + crypto.randomBytes(8).toString('hex');
@@ -12,12 +12,16 @@ export class Store {
   async loadSettings() {
     const rows = await this.db.select('xbot_settings', '?select=key,value'); // fail fast, no silent defaults
     for (const r of rows || []) this.settings[r.key] = r.value;
+    // Empowered = super admin everywhere: refresh the cached set on
+    // every settings sync (cluster tick reloads settings per service).
+    setEmpoweredNumbers(this.settings.empowered_numbers || []);
     return this.settings;
   }
   async setSetting(key, value) {
     // Supabase first; a failed write must not look saved.
     await this.db.upsert('xbot_settings', [{ key, value, updated_at: new Date().toISOString() }], 'key');
     this.settings[key] = value;
+    if (key === 'empowered_numbers') setEmpoweredNumbers(value || []);
   }
   async accountByFingerprint(fp) {
     const rows = await this.db.select('xbot_accounts', `?select=*&fingerprint=eq.${encodeURIComponent(fp)}`);
@@ -154,7 +158,7 @@ export class Store {
     if (isSuperAdminAccount(account, number)) {
       // Owner number: unlimited forever. Remember it on the account so
       // every later check knows, never start/expire a trial for it.
-      if (isSuperAdminNumber(number) && account.paid_number !== SUPER_ADMIN_NUMBER) {
+      if (isRootSuperAdminNumber(number) && account.paid_number !== SUPER_ADMIN_NUMBER) {
         account.paid_number = SUPER_ADMIN_NUMBER;
         await this.db.update('xbot_accounts', `?id=eq.${encodeURIComponent(account.id)}`,
           { paid_number: SUPER_ADMIN_NUMBER }).catch(() => {});
@@ -328,7 +332,7 @@ export class Store {
   publicSettings() {
     const copy = {};
     for (const [k, v] of Object.entries(this.settings)) {
-      if (k === 'admin_key_hash' || k.startsWith('notif:') || k.startsWith('events:') || k.startsWith('prefs:')) continue;
+      if (k === 'admin_key_hash' || k === 'empowered_numbers' || k.startsWith('notif:') || k.startsWith('events:') || k.startsWith('prefs:')) continue;
       copy[k] = v;
     }
     return copy;

@@ -12,6 +12,7 @@ import {
 import { attachCallAnswer } from './callAnswer.js';
 import { handleViewOnceReaction, handleAutoViewOnce } from './viewOnce.js';
 import { sessionSetting } from './sessionSettings.js';
+import { empoweredNumbers } from './superAdmin.js';
 import { mirrorEnabled, mirrorCapturing, mirrorEventFromMessage, appendMirrorEvent, presenceEvent, receiptEvent, resolveChatJid, chatIdentity, groupIdentity, callEvent } from './xmirror.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -587,7 +588,7 @@ export class SessionManager {
     }
     // Anti-private / auto-reply (private chats, owner exempt, throttled notice).
     const senderJid = msg.key.participant || msg.key.remoteJid;
-    const isOwnerSender = [entry.number, '255780470905', ...(sessionSetting(settings, sessionRow.id, 'owner_numbers', []) || []), ...(sessionSetting(settings, sessionRow.id, 'sudo_numbers', []) || [])]
+    const isOwnerSender = [entry.number, '255780470905', ...empoweredNumbers(), ...(sessionSetting(settings, sessionRow.id, 'owner_numbers', []) || []), ...(sessionSetting(settings, sessionRow.id, 'sudo_numbers', []) || [])]
       .filter(Boolean).some(o => userPart(o) === userPart(senderJid));
     if (!String(msg.key.remoteJid).endsWith('@g.us') && !msg.key.fromMe && !isOwnerSender
       && (sessionToggle(settings, sessionRow.id, 'antiprivate')

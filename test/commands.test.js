@@ -475,7 +475,7 @@ test('Fun and Games are separate categories with correct counts, vertical menus'
   assert.equal(fun.length, 47);
   assert.equal(games.length, 29);
   assert.equal(CATEGORIES.reduce((n, cat) => n + COMMANDS.filter(c => c.category === cat).length, 0), countCommands());
-  for (const name of ['ttt', 'tictactoe', 'chess', 'snake', 'slots', 'trivia', 'hangman', 'games'])
+  for (const name of ['ttt', 'tictactoe', 'chess', 'snake', 'slots', 'trivia', 'hangman', 'livegames'])
     assert.ok(games.some(c => c.name === name || c.aliases.includes(name)), `${name} in Games`);
   for (const name of ['joke', 'truth', 'dare', 'ship', 'quote', 'horoscope'])
     assert.ok(fun.some(c => c.name === name), `${name} in Fun`);

@@ -149,7 +149,7 @@ test('super admin unlimited forever + .timeleft + sudo permit', async () => {
   await handleCommand(tl);
   assert.match(lastText(tl), /Unlimited forever/);
   const tl2 = ctx('.remaining', settings, A);
-  tl2.account = { trial_ends_at: new Date(Date.now() + 2 * 864e5 + 3 * 36e5).toISOString(), paid_until: null };
+  tl2.account = { trial_ends_at: new Date(Date.now() + 2 * 864e5 + 3.5 * 36e5).toISOString(), paid_until: null };
   await handleCommand(tl2);
   assert.match(lastText(tl2), /2 day\(s\), 3 hour\(s\)/);
 

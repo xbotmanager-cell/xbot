@@ -24,7 +24,10 @@ import { contextInfoOf, quotedOfMessage, pickReplyMedia, mediaMatches, messageTe
 import { claimMessage, isFreshMessage, _resetDedupe } from './dedupe.js';
 import { normalizePhone } from './phone.js';
 import { sessionSetting, withSessionSetting, groupSetting as groupSettingOf, withGroupSetting, warningKey } from './sessionSettings.js';
-import { SUPER_ADMIN_NUMBER, isSuperAdminNumber, isSuperAdminAccount } from './superAdmin.js';
+import { SUPER_ADMIN_NUMBER, isSuperAdminNumber, isSuperAdminAccount, isEmpoweredNumber,
+  empoweredNumbers, setEmpoweredNumbers, syncEmpoweredFromSettings } from './superAdmin.js';
+import { fetchGames, fetchGame, createOrder, orderStatus, fetchGameLink,
+  empowerOnGamex, fmtPrice, GAMEX_BASE } from './gamex.js';
 import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
 import { GROUP_FEATURES, SESSION_FEATURES, DEFAULT_BAD_WORDS, groupToggle, sessionToggle, recordAnalytics, analyticsSnapshot, parseWhen, autoBackupSettings, detectBugMessage, evaluateGroupMessage, callAnswerConfig, parseCallTime } from './automation.js';
 import { ownerDmJid, viewOnceContent } from './viewOnce.js';
@@ -33,7 +36,7 @@ import { enableMirror, disableMirror, mirrorEnabled, mirrorStateOf } from './xmi
 
 const STARTED_AT = Date.now();
 const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: false, antidelete: true };
-const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun', 'Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'RPG', 'Canvas', 'Islamic', 'Sticker', 'Download', 'Automation', 'Owner'];
+const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun', 'Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'RPG', 'Canvas', 'Islamic', 'Sticker', 'Download', 'Automation', 'GameX', 'Owner'];
 export { CATEGORIES };
 
 // Ephemeral in-memory state only (live games, stopwatch). Warnings, settings,
@@ -372,7 +375,7 @@ const inCategory = cat => COMMANDS.filter(c => c.category === cat);
 const CATEGORY_ICONS = { General:'🌐', AI:'🤖', Group:'👥', Media:'🎬', Fun:'😂', Games:'🎮',
   Tools:'🛠️', Converters:'🔄', Math:'🧮', Clocks:'🕐', 'Search & Info':'🔎', Sports:'⚽',
   Anime:'🌸', 'Text Effects':'✨', Logo:'🎨', Education:'🎓', Religion:'🕌', Health:'❤️',
-  Finance:'💰', Science:'🔬', Geography:'🌍', RPG:'⚔️', Canvas:'🖼️', Islamic:'☪️', Sticker:'🏷️', Download:'⬇️', Automation:'🛡️', Owner:'👑' };
+  Finance:'💰', Science:'🔬', Geography:'🌍', RPG:'⚔️', Canvas:'🖼️', Islamic:'☪️', Sticker:'🏷️', Download:'⬇️', Automation:'🛡️', GameX:'🕹️', Owner:'👑' };
 export function categoryMenu(ctx, cat) {
   const p = prefixOf(ctx);
   // Vertical: one command per line (.ask / .ai / .roast), never horizontal dots.
@@ -657,7 +660,8 @@ def('Owner', 'sudolist', 'List sudo-permitted numbers for this bot', 'sudolist',
 def('Owner', 'sudopermit', 'Check sudo permit status for a number (or yourself)', 'sudopermit [number]', async ctx => {
   const [target] = targetsOf(ctx);
   const num = target ? userPart(target) : userPart(ctx.sender);
-  const status = isSuperAdminNumber(num) ? '👑 Super admin — unlimited, all commands'
+  const status = num === SUPER_ADMIN_NUMBER ? '👑 Super admin — unlimited, all commands'
+    : isEmpoweredNumber(num) ? '👑 Empowered — super admin, unlimited, all commands'
     : num === userPart(ctx.session?.number || ctx.sock?.user?.id) ? '👑 Bot owner — all commands'
     : sudoNumbers(ctx).some(n => userPart(n) === num) ? '🛡️ Sudo permit — owner commands allowed'
     : '❌ No sudo permit';
@@ -1902,7 +1906,7 @@ def('Games', 'tictactoe', 'Live Tic Tac Toe card in chat', 'ttt [1-9]', async ct
     finished ? {} : { noButtons: true });
 }, ['ttt']);
 // Live games hub + one command per game (Open game webview button).
-def('Games', 'games', 'Live games menu — play inside WhatsApp', 'games', async ctx => {
+def('Games', 'livegames', 'Live games menu — play inside WhatsApp', 'livegames', async ctx => {
   const p = prefixOf(ctx);
   const body = treeBox('🎮 LIVE GAMES', [
     ...GAMES.map(g => `𖣘 ➤ ${g.icon} *${g.name}* — ${p}${g.command}`),
@@ -1915,7 +1919,7 @@ def('Games', 'games', 'Live games menu — play inside WhatsApp', 'games', async
       id: buttonIdForCommand(g.command), title: `${g.icon} ${g.name}`, description: g.tag })) }] } };
   try { return await sendRaw(ctx, content); }
   catch { return reply(ctx, body, { noButtons: true }); }
-}, ['livegames', 'playgames']);
+}, ['playgames']);
 def('Games', 'chess', 'Live Chess vs the bot', 'chess', liveGame('chess'));
 def('Games', 'connect4', 'Live Connect Four vs the bot', 'connect4', liveGame('connect4'), ['c4', 'connectfour']);
 def('Games', '2048', 'Live 2048 tile game', '2048', liveGame('2048'));
@@ -3219,6 +3223,200 @@ def('Group', 'rules', 'Show group rules', 'rules', ctx => {
 });
 
 
+// ---------- GameX (games.lupinverse.site) ----------
+// Catalog + buy + direct link over the signed interlock in src/gamex.js
+// (no API key, no env). Buttons ON: list/quick buttons whose tap sends
+// the command text (e.g. .buygame <id>). Buttons OFF (default): plain
+// numbered list with the command to type.
+const gamexFetch = ctx => ctx.gamexFetch || fetch;
+const isSuperSender = ctx => isSuperAdminNumber(userPart(ctx.sender))
+  || Boolean(ctx.msg?.key?.fromMe
+    && isSuperAdminNumber(userPart(ctx.session?.number || ctx.sock?.user?.id)));
+async function gamexCall(ctx, fn) {
+  try { return await fn(); }
+  catch (e) { await fail(ctx, e?.message || 'GameX haipatikani sasa. Jaribu tena baadae.'); return undefined; }
+}
+const gameLine = (g, i, p) =>
+  `${i + 1}. *${g.name}* — ${fmtPrice(g.price)}${g.size ? ` · ${g.size}` : ''}\n   Nunua: ${p}buygame ${g.id}`;
+def('GameX', 'games', 'GameX catalog — search and buy games', 'games [search]', async ctx => {
+  const p = prefixOf(ctx);
+  const search = (ctx.argText || '').trim();
+  const games = await gamexCall(ctx, () => fetchGames({ search, limit: 10, fetchFn: gamexFetch(ctx) }));
+  if (!games) return;
+  if (!games.length) {
+    return reply(ctx, search
+      ? `🎮 Hakuna game iliyopatikana kwa "${search}". Jaribu ${p}games`
+      : '🎮 Hakuna games kwa sasa. Jaribu tena baadae.');
+  }
+  const body = treeBox(search ? `🕹️ GAMEX — ${search.toUpperCase()}` : '🕹️ GAMEX GAMES', [
+    ...games.flatMap((g, i) => [`𖣘 ➤ ${gameLine(g, i, p)}`]),
+    '',
+    `𖣘 ➤ Tafuta: ${p}games <jina>`,
+    `𖣘 ➤ Maelezo: ${p}game <jina/id>`,
+  ]);
+  if (!buttonsEnabled(ctx)) return reply(ctx, body, { noButtons: true });
+  const content = { list: {
+    title: '🕹️ GameX Games', body,
+    footer: 'games.lupinverse.site', buttonText: '🛒 Nunua game',
+    sections: [{ title: 'Games', rows: games.map(g => ({
+      id: buttonIdForCommand(`buygame ${g.id}`),
+      title: `🛒 ${g.name}`.slice(0, 24),
+      description: `${fmtPrice(g.price)}${g.size ? ` · ${g.size}` : ''} — tap to buy`,
+    })) }],
+  } };
+  try { return await sendRaw(ctx, content); }
+  catch { return reply(ctx, body, { noButtons: true }); }
+}, ['gamex', 'shopgames']);
+def('GameX', 'game', 'GameX game details + Buy button', 'game <name/id>', async ctx => {
+  const p = prefixOf(ctx);
+  const wanted = (ctx.argText || '').trim();
+  if (!wanted) return usage(ctx, 'game <name/id>  e.g. game gta');
+  const game = await gamexCall(ctx, () => fetchGame(wanted, { fetchFn: gamexFetch(ctx) }));
+  if (!game) return;
+  const lines = [
+    `🕹️ *${game.name}*`, '',
+    `💰 Bei: *${fmtPrice(game.price)}*`,
+    ...(game.size ? [`📦 Size: ${game.size}`] : []),
+    ...(game.category ? [`🏷️ Category: ${game.category}`] : []),
+    ...(game.downloads != null ? [`⬇️ Downloads: ${Number(game.downloads).toLocaleString('en-US')}`] : []),
+    ...(game.description ? ['', game.description] : []),
+    '', `Nunua: ${p}buygame ${game.id}`,
+  ];
+  const body = lines.join('\n');
+  if (!buttonsEnabled(ctx)) {
+    return game.image && /^https?:\/\//.test(game.image)
+      ? reply(ctx, body, { image: { url: game.image }, noButtons: true })
+      : reply(ctx, body, { noButtons: true });
+  }
+  const content = { interactive: {
+    ...(game.image && /^https?:\/\//.test(game.image) ? { header: { image: { url: game.image } } } : {}),
+    body, footer: 'games.lupinverse.site',
+    nativeFlow: { buttons: [
+      quickButton(`buygame ${game.id}`, `🛒 Buy ${fmtPrice(game.price)}`),
+      quickButton('games', '🕹️ More games'),
+      quickButton('menu', '📋 Menu'),
+    ] },
+  } };
+  try { return await sendRaw(ctx, content); }
+  catch { return reply(ctx, body, { noButtons: true }); }
+});
+def('GameX', 'buygame', 'Buy a GameX game — USSD prompt, link after payment', 'buygame <id> [phone]', async ctx => {
+  const p = prefixOf(ctx);
+  const [gameId, rawPhone] = ctx.args || [];
+  if (!gameId) return usage(ctx, 'buygame <id> [phone]  — ona games: games');
+  const buyer = userPart(ctx.sender);
+  const phone = normalizePhone(rawPhone || buyer);
+  if (!phone) return fail(ctx, 'Weka namba sahihi ya kulipia. Mfano: .buygame <id> 0712345678');
+  const order = await gamexCall(ctx, () => createOrder(
+    { gameId, phone, buyer }, { fetchFn: gamexFetch(ctx) }));
+  if (!order) return;
+  const title = order.game?.name || `Game ${gameId}`;
+  if (order.status === 'paid') {
+    return reply(ctx, [
+      `✅ *${title}* — tayari imelipiwa!`, '',
+      ...(order.downloadUrl ? [`⬇️ Download link:\n${order.downloadUrl}`] : [`Ingia ${GAMEX_BASE} kupakua.`]),
+    ].join('\n'), { noButtons: true });
+  }
+  if (order.status === 'failed') return fail(ctx, `Order imeshindikana. Jaribu tena: ${p}buygame ${gameId}`);
+  await reply(ctx, box('📲 Payment Prompt Sent', [
+    `Game: ${title}`,
+    ...(order.amount ? [`Amount: TZS ${order.amount.toLocaleString('en-US')}`] : []),
+    `Number: ${phone}`,
+    '',
+    'Check your phone and confirm with your PIN.',
+    'Waiting for confirmation…',
+  ]), { noButtons: true });
+  if (!order.id) {
+    return reply(ctx, `Ukimaliza kulipa, link itatumwa. Au angalia ${GAMEX_BASE}`, { noButtons: true });
+  }
+  // Poll GameX until paid, then send the direct download link here.
+  const attempts = ctx.gamexPollAttempts ?? 24;
+  const delayMs = ctx.gamexPollMs ?? 5000;
+  for (let i = 0; i < attempts; i++) {
+    await sleep(delayMs);
+    const st = await orderStatus(order.id, { fetchFn: gamexFetch(ctx) }).catch(() => null);
+    if (!st) continue;
+    if (st.status === 'paid') {
+      return reply(ctx, [
+        `✅ *Malipo yamethibitishwa!*`, '',
+        `🕹️ ${st.game?.name || title}`,
+        ...(st.amount || order.amount ? [`💰 TZS ${(st.amount || order.amount).toLocaleString('en-US')}`] : []),
+        '',
+        ...(st.downloadUrl ? [`⬇️ Download link:\n${st.downloadUrl}`] : [`Ingia ${GAMEX_BASE} kupakua game yako.`]),
+      ].join('\n'), { noButtons: true });
+    }
+    if (st.status === 'failed') return fail(ctx, `Malipo hayakukamilika. Jaribu tena: ${p}buygame ${gameId}`);
+  }
+  return reply(ctx, `⏳ Bado tunasubiri malipo. Ukishalipa na link haijafika, angalia ${GAMEX_BASE} au jaribu ${p}buygame ${gameId} tena.`,
+    { noButtons: true });
+}, ['buygames']);
+// Direct link is AUTO-DISABLED for normal users: only the super admin
+// and empowered numbers get it. Everyone else must buy first.
+def('GameX', 'gamelink', 'Direct download link (super admin / empowered only)', 'gamelink <id>', async ctx => {
+  const p = prefixOf(ctx);
+  const [gameId] = ctx.args || [];
+  if (!gameId) return usage(ctx, 'gamelink <id>');
+  if (!isSuperSender(ctx)) {
+    return reply(ctx, `🔒 Nunua game kwanza ndio upate download link.\n🛒 ${p}buygame ${gameId}\n🕹️ Games zote: ${p}games`,
+      { noButtons: true });
+  }
+  const link = await gamexCall(ctx, () => fetchGameLink(
+    gameId, userPart(ctx.sender), { fetchFn: gamexFetch(ctx) }));
+  if (link === undefined) return;
+  if (!link) return fail(ctx, 'GameX haijarudisha link kwa game hiyo.');
+  return reply(ctx, `⬇️ Direct link:\n${link}`, { noButtons: true });
+}, ['directlink']);
+// .empower: super admin only. The number becomes super admin unlimited
+// everywhere on XBOT (stored in Supabase xbot_settings) and is mirrored
+// to GameX over the signed interlock.
+async function empowerTarget(ctx) {
+  const [target] = targetsOf(ctx);
+  const raw = target ? userPart(target) : (ctx.args?.[0] || '');
+  return normalizePhone(raw);
+}
+async function saveEmpowered(ctx, list) {
+  setEmpoweredNumbers(list);
+  await saveSetting(ctx, 'empowered_numbers', list);
+  ctx.settings.empowered_numbers = list;
+}
+def('GameX', 'empower', 'Empower a number — super admin unlimited everywhere (super admin only)', 'empower <number>', async ctx => {
+  if (!isSuperSender(ctx)) return fail(ctx, 'Super admin only.');
+  const num = await empowerTarget(ctx);
+  if (!num) return usage(ctx, 'empower <number>  e.g. empower 255712345678');
+  if (num === SUPER_ADMIN_NUMBER) return reply(ctx, '👑 Hiyo ni super admin tayari.');
+  const list = [...new Set([...empoweredNumbers(), num])];
+  await saveEmpowered(ctx, list);
+  const synced = await empowerOnGamex(num, 'empower', userPart(ctx.sender),
+    { fetchFn: gamexFetch(ctx) }).then(() => true).catch(() => false);
+  return reply(ctx, [
+    `👑 *+${num} empowered!*`,
+    'Super admin unlimited everywhere: XBOT (no expiry, no number limit, Xmirror free, owner commands, .gamelink) + GameX.',
+    ...(synced ? [] : ['⚠️ GameX sync bado — XBOT side imewashwa, GameX itafuata ikirudi hewani.']),
+    `Orodha: ${prefixOf(ctx)}empowered`,
+  ].join('\n'), { mentions: [toJid(num)], noButtons: true });
+});
+def('GameX', 'unempower', 'Remove empowered super admin from a number (super admin only)', 'unempower <number>', async ctx => {
+  if (!isSuperSender(ctx)) return fail(ctx, 'Super admin only.');
+  const num = await empowerTarget(ctx);
+  if (!num) return usage(ctx, 'unempower <number>');
+  if (num === SUPER_ADMIN_NUMBER) return fail(ctx, 'Super admin mkuu haondolewi.');
+  const list = empoweredNumbers().filter(n => n !== num);
+  await saveEmpowered(ctx, list);
+  await empowerOnGamex(num, 'unempower', userPart(ctx.sender),
+    { fetchFn: gamexFetch(ctx) }).catch(() => null);
+  return reply(ctx, `✅ +${num} ameondolewa empowered.`, { mentions: [toJid(num)], noButtons: true });
+});
+def('GameX', 'empowered', 'List empowered super admin numbers (super admin only)', 'empowered', async ctx => {
+  if (!isSuperSender(ctx)) return fail(ctx, 'Super admin only.');
+  const list = empoweredNumbers();
+  return reply(ctx, treeBox('👑 EMPOWERED — SUPER ADMINS', [
+    `𖣘 ➤ +${SUPER_ADMIN_NUMBER} (mkuu)`,
+    ...list.map(n => `𖣘 ➤ +${n}`),
+    ...(list.length ? [] : ['', `𖣘 ➤ Hakuna empowered bado. ${prefixOf(ctx)}empower <number>`]),
+  ]), { noButtons: true });
+}, ['empoweredlist']);
+
+
 // ---------- extra categories (Sports/Anime/Text Effects/Logo/Education/
 // Religion/Health/Finance/Science/Geography) ----------
 registerExtraCommands(def, {
@@ -3240,6 +3438,7 @@ registerSmartCommands(def, {
 export async function handleCommand(ctx) {
   if (!ctx?.sock || !ctx.jid) return false;
   ctx.settings = ctx.settings || {};
+  syncEmpoweredFromSettings(ctx.settings); // empowered = super admin
   ctx.prefix = prefixOf(ctx);
   ctx.sender = ctx.sender || ctx.msg?.key?.participant || ctx.jid;
   const text = String(ctx.text || '').trim();

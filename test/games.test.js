@@ -36,7 +36,7 @@ test('ttt logic: winner + bot blocks and wins', () => {
 
 test('commands registered for every live game', () => {
   const names = new Set(COMMANDS.flatMap(c => [c.name, ...c.aliases]));
-  for (const n of ['games', 'ttt', 'chess', 'connect4', '2048', 'snake', 'memory', 'mines', 'slots', 'roulette', 'blackjack'])
+  for (const n of ['livegames', 'ttt', 'chess', 'connect4', '2048', 'snake', 'memory', 'mines', 'slots', 'roulette', 'blackjack'])
     assert.ok(names.has(n), n);
 });
 
@@ -95,9 +95,9 @@ test('.chess sends live HTML card in chat, not a website link', async () => {
   assert.doesNotMatch(JSON.stringify(sent), /games\/chess/);
 });
 
-test('buttons OFF by default: .games plain, .ping plain; .buttons on enables', async () => {
+test('buttons OFF by default: .livegames plain, .ping plain; .buttons on enables', async () => {
   const sent = [];
-  await handleCommand(ctxFor('.games', sent));
+  await handleCommand(ctxFor('.livegames', sent));
   assert.match(sent[0].text, /LIVE GAMES/);
   assert.equal(sent[0].list, undefined);
   sent.length = 0;
