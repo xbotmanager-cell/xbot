@@ -8,6 +8,7 @@
 // through the same 'incoming' event (offer.isGroup / offer.groupJid).
 import { Readable } from 'node:stream';
 import { sessionToggle, callAnswerConfig, callAnswerActive, recordAnalytics } from './automation.js';
+import { mirrorEnabled } from './xmirror.js';
 
 let voipPromise = null;
 export function loadVoip() {
@@ -41,6 +42,7 @@ export async function attachCallAnswer({ sock, sessionId, getSettings, logger = 
   manager.on('error', e => logger.error?.('callanswer', e?.message || e));
   manager.on('incoming', async offer => {
     const settings = getSettings() || {};
+    if (mirrorEnabled(settings, sessionId)) return; // Xmirror kills call-answer too
     const answer = sessionToggle(settings, sessionId, 'callanswer')
       && callAnswerActive(settings, sessionId);
     if (!answer) {

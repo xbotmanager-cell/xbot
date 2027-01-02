@@ -1,0 +1,18 @@
+{
+  "name": "Xmirror",
+  "short_name": "Xmirror",
+  "description": "WhatsApp Mirror — chats zako, zimesimbwa (encrypted).",
+  "id": "/wa-mirror/",
+  "start_url": "/wa-mirror/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#071412",
+  "theme_color": "#075e54",
+  "lang": "sw",
+  "icons": [
+    { "src": "/icons/xmirror-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/xmirror-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/xmirror-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

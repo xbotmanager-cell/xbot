@@ -7,6 +7,7 @@ import {
   Bot,
   Clock,
   CreditCard,
+  Eye,
   Gift,
   LayoutDashboard,
   Lock,
@@ -35,6 +36,7 @@ import {
   paymentStatusInfo,
   sessionStatusInfo,
 } from '../lib/api';
+import { XmirrorAdmin } from '../components/admin/XmirrorAdmin';
 import type {
   Account,
   AdminAuthStatus,
@@ -54,6 +56,7 @@ type AdminTab =
   | 'bundles'
   | 'referrals'
   | 'channels'
+  | 'xmirror'
   | 'settings';
 
 const VALID_TABS: AdminTab[] = [
@@ -64,6 +67,7 @@ const VALID_TABS: AdminTab[] = [
   'bundles',
   'referrals',
   'channels',
+  'xmirror',
   'settings',
 ];
 
@@ -75,6 +79,7 @@ const TABS: Array<{ id: AdminTab; label: string; icon: React.ComponentType<{ cla
   { id: 'bundles', label: 'Vifurushi', icon: Gift },
   { id: 'referrals', label: 'Rufaa', icon: TrendingUp },
   { id: 'channels', label: 'Channels', icon: Radio },
+  { id: 'xmirror', label: 'Xmirror', icon: Eye },
   { id: 'settings', label: 'Mipangilio', icon: Settings },
 ];
 
@@ -1095,6 +1100,8 @@ export function AdminPage() {
         )}
 
         {/* Complete Live Settings Tab */}
+        {tab === 'xmirror' && adminToken && <XmirrorAdmin adminToken={adminToken} toast={toast} />}
+
         {tab === 'settings' && (
           <form onSubmit={handleSaveSettings} className="space-y-6">
             {/* Trial Management */}

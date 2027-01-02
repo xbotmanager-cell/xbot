@@ -9,6 +9,13 @@ import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
 import { normalizePhone, INVALID_PHONE_MSG } from './phone.js';
 import { countCommands } from './commands.js';
 import { GAMES } from './games.js';
+import { verifyMirrorLogin, loadMirrorRows } from './xmirror.js';
+import {
+  packById, mirrorUnlockState, grantMirrorUnlock, setMirrorUnlockFeatures,
+  MIRROR_FEATURES, MIRROR_PACKS,
+  saveMirrorPayment, mirrorPaymentById, mirrorPaymentByRef,
+} from './xmirrorUnlocks.js';
+import { isSuperAdminNumber } from './superAdmin.js';
 
 const rootDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = path.join(rootDir, 'dist');
@@ -20,6 +27,7 @@ const MIME = {
   '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json',
   '.svg': 'image/svg+xml',
   '.webp': 'image/webp',
   '.png': 'image/png',
@@ -74,6 +82,8 @@ const buildReceipt = (payment, bundle, account) => ({
 export function createServer({ cfg, store, sessions, cluster = null }) {
   const pay = new HarakaPay(cfg.harakaKey);
   const adminTokens = new Map(); // token -> { expiresAt }
+  const mirrorTokens = new Map(); // token -> { sessionId, number, expiresAt }
+  const mirrorLoginFails = new Map(); // number -> { count, until }
   const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 
   const issueAdminToken = () => {
@@ -187,10 +197,128 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
     return { ...payment, status: 'paid', provider_ref: providerRef };
   }
 
+  // Xmirror pack payment: same gateway, name never shown. On paid, grant
+  // the 7-day unlock for that session only (expiry in Supabase settings).
+  async function confirmMirrorPayment(payment) {
+    if (!payment || payment.status === 'paid') return payment;
+    if (!cfg.harakaKey || !payment.provider_ref) return payment;
+    const st = await pay.status(payment.provider_ref).catch(() => ({ paid: false, failed: false }));
+    if (st.failed) {
+      const failed = { ...payment, status: 'failed' };
+      await saveMirrorPayment({ store, settings: store.settings, payment: failed }).catch(() => {});
+      return failed;
+    }
+    if (!st.paid) return payment;
+    const paid = { ...payment, status: 'paid', paid_at: new Date().toISOString() };
+    await saveMirrorPayment({ store, settings: store.settings, payment: paid });
+    await grantMirrorUnlock({ store, settings: store.settings, sessionId: payment.session_id, packId: payment.pack_id });
+    return paid;
+  }
+
   return http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
       const p = url.pathname;
+
+      // ---------- Xmirror (WhatsApp Mirror, encrypted) ----------
+      // Username = number, password = generated key. Server only verifies
+      // and serves ciphertext; decryption happens in the browser.
+      const manifestMatch = p.match(/^\/api\/wa-mirror\/(\d+)\/manifest\.webmanifest$/);
+      if (manifestMatch && req.method === 'GET') {
+        const num = manifestMatch[1];
+        res.writeHead(200, { 'Content-Type': 'application/manifest+json', 'Cache-Control': 'no-cache' });
+        return res.end(JSON.stringify({
+          name: 'Xmirror', short_name: 'Xmirror',
+          description: 'WhatsApp Mirror — chats zako, zimesimbwa (encrypted).',
+          id: `/wa-mirror/${num}/`, start_url: `/wa-mirror/${num}/`, scope: '/',
+          display: 'standalone', orientation: 'portrait',
+          background_color: '#071412', theme_color: '#075e54', lang: 'sw',
+          icons: [
+            { src: '/icons/xmirror-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+            { src: '/icons/xmirror-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+            { src: '/icons/xmirror-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+          ],
+        }));
+      }
+      const mirrorMatch = p.match(/^\/api\/wa-mirror\/(\d+)\/(login|data|unlocks|pay)(?:\/([A-Za-z0-9_-]+))?$/);
+      if (mirrorMatch) {
+        const [, number, action, subId] = mirrorMatch;
+        if (action === 'login' && req.method === 'POST') {
+          const fails = mirrorLoginFails.get(number);
+          if (fails && fails.until > Date.now()) return json(res, 429, { error: 'Majaribio mengi. Subiri dakika 5.' });
+          const b = await readBody(req);
+          const hit = verifyMirrorLogin(store.settings, number, b.password || '');
+          if (!hit) {
+            const count = (fails?.count || 0) + 1;
+            mirrorLoginFails.set(number, { count, until: count >= 5 ? Date.now() + 5 * 60 * 1000 : 0 });
+            return json(res, 401, { error: 'Password si sahihi au Xmirror haijawashwa.' });
+          }
+          mirrorLoginFails.delete(number);
+          const token = crypto.randomBytes(32).toString('hex');
+          mirrorTokens.set(token, { sessionId: hit.sessionId, number, expiresAt: Date.now() + TOKEN_TTL_MS });
+          return json(res, 200, { token, number, salt: hit.salt,
+            unlocks: mirrorUnlockState(store.settings, hit.sessionId, Date.now(), { free: isSuperAdminNumber(number) }) });
+        }
+        const auth = String(req.headers.authorization || '');
+        const entry = auth.startsWith('Bearer ') ? mirrorTokens.get(auth.slice(7).trim()) : null;
+        if (!entry || entry.number !== number || entry.expiresAt <= Date.now()) {
+          return json(res, 401, { error: 'Ingia tena.' });
+        }
+        if (action === 'data' && req.method === 'GET') {
+          const free = isSuperAdminNumber(number);
+          const rows = await loadMirrorRows({ db: store.db, settings: store.settings, sessionId: entry.sessionId, free });
+          return json(res, 200, { rows, unlocks: mirrorUnlockState(store.settings, entry.sessionId, Date.now(), { free }) });
+        }
+        if (action === 'unlocks' && req.method === 'GET') {
+          return json(res, 200, { unlocks: mirrorUnlockState(store.settings, entry.sessionId, Date.now(), { free: isSuperAdminNumber(number) }) });
+        }
+        if (action === 'pay' && req.method === 'POST' && !subId) {
+          if (isSuperAdminNumber(number)) {
+            return json(res, 200, { free: true, message: 'Owner: kila kitu ni bure.',
+              unlocks: mirrorUnlockState(store.settings, entry.sessionId, Date.now(), { free: true }) });
+          }
+          const b = await readBody(req);
+          const pack = packById(b.pack_id || b.packId || '');
+          if (!pack) return json(res, 400, { error: 'Kifurushi si sahihi.' });
+          if (!isTzPhone(b.phone || '')) return json(res, 400, { error: 'Weka namba sahihi ya Tanzania (mfano 0712 345 678).' });
+          if (!cfg.harakaKey) return json(res, 503, { error: 'Huduma ya malipo haijawekwa kwa sasa.' });
+          const payment = {
+            id: id('xmp_'), session_id: entry.sessionId, number,
+            pack_id: pack.id, amount_tzs: pack.price_tzs,
+            phone: normalizeTz(b.phone), status: 'pending',
+            provider_ref: null, created_at: new Date().toISOString(),
+          };
+          await saveMirrorPayment({ store, settings: store.settings, payment });
+          let out;
+          try {
+            out = await pay.collect({
+              phone: payment.phone, amount: pack.price_tzs,
+              description: `Xmirror ${pack.label} siku 7`,
+              webhookUrl: `https://${store.settings.site_domain || 'xbot.lupinverse.site'}/api/pay/webhook`,
+            });
+          } catch (err) {
+            await saveMirrorPayment({ store, settings: store.settings,
+              payment: { ...payment, status: 'failed' } }).catch(() => {});
+            throw err;
+          }
+          if (out?.order_id) {
+            payment.provider_ref = String(out.order_id);
+            await saveMirrorPayment({ store, settings: store.settings, payment });
+          }
+          return json(res, 200, { payment,
+            message: 'Ombi limetumwa. Angalia simu yako, thibitisha malipo kwa PIN.' });
+        }
+        if (action === 'pay' && req.method === 'GET' && subId) {
+          const found = mirrorPaymentById(store.settings, subId);
+          if (!found || found.session_id !== entry.sessionId) {
+            return json(res, 404, { error: 'Malipo hayakupatikana' });
+          }
+          const payment = await confirmMirrorPayment(found);
+          return json(res, 200, { payment,
+            unlocks: mirrorUnlockState(store.settings, entry.sessionId, Date.now(), { free: isSuperAdminNumber(number) }) });
+        }
+        return json(res, 405, { error: 'Method hairuhusiwi' });
+      }
 
       // ---------- Public Platform Metadata ----------
       if (p === '/api/health') return json(res, 200, { ok: true, bot: store.settings.bot_name || 'XBOT', service_id: cluster?.serviceId || cfg.serviceId || 'xbot-1', cluster: cluster ? cluster.available !== false : false, commands: countCommands() });
@@ -559,6 +687,8 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
         let rows = await store.db.select('xbot_payments', `?select=*&provider_ref=eq.${encodeURIComponent(oid)}`);
         if (!rows?.[0]) rows = await store.db.select('xbot_payments', `?select=*&id=eq.${encodeURIComponent(oid)}`);
         if (rows?.[0]) await confirmPayment(rows[0]);
+        const mirrorPay = mirrorPaymentByRef(store.settings, oid) || mirrorPaymentById(store.settings, oid);
+        if (mirrorPay) await confirmMirrorPayment(mirrorPay);
         return json(res, 200, { ok: true });
       }
 
@@ -847,6 +977,75 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
           return json(res, 200, { channels });
         }
 
+
+        // Xmirror admin: pick accesses per session/number + manual pack.
+        if (p === '/api/admin/xmirror' && req.method === 'GET') {
+          const [sess, accounts] = await Promise.all([
+            store.db.select('xbot_sessions', '?select=*&order=created_at.desc&limit=500').catch(() => []),
+            store.db.select('xbot_accounts', '?select=*&limit=500').catch(() => []),
+          ]);
+          const accMap = new Map((accounts || []).map(a => [a.id, a]));
+          const rows = (sess || []).map(sx => {
+            const acc = accMap.get(sx.account_id) || null;
+            const free = isSuperAdminNumber(sx.number);
+            return {
+              ...sx,
+              live_status: sessions.info(sx.id).status !== 'offline' ? sessions.info(sx.id).status : sx.status,
+              account: acc ? publicAccount(acc) : null,
+              mirror_enabled: Boolean(store.settings.xmirror?.[sx.id]?.enabled),
+              free,
+              unlocks: mirrorUnlockState(store.settings, sx.id, Date.now(), { free }),
+            };
+          });
+          return json(res, 200, { sessions: rows, features: MIRROR_FEATURES, packs: MIRROR_PACKS, bundles: store.settings.bundles || [] });
+        }
+
+        if (p === '/api/admin/xmirror' && req.method === 'POST') {
+          const b = await readBody(req);
+          const sessRows = await store.db.select('xbot_sessions', `?select=*&id=eq.${encodeURIComponent(b.session_id || '')}`).catch(() => []);
+          const sx = sessRows?.[0];
+          if (!sx) return json(res, 404, { error: 'Session haikupatikana' });
+          if (isSuperAdminNumber(sx.number)) {
+            return json(res, 200, { ok: true, free: true, unlocks: mirrorUnlockState(store.settings, sx.id, Date.now(), { free: true }) });
+          }
+          const pack = b.pack_id ? packById(b.pack_id) : null;
+          const features = pack ? pack.features : (Array.isArray(b.features) ? b.features : []);
+          try {
+            const unlocks = await setMirrorUnlockFeatures({
+              store, settings: store.settings, sessionId: sx.id, features,
+              days: b.days ?? pack?.days ?? 7, mode: b.mode || 'grant',
+            });
+            return json(res, 200, { ok: true, unlocks });
+          } catch (e) { return json(res, 400, { error: e.message }); }
+        }
+
+        // Manual deployment pack for a session: bundle or days/extra numbers.
+        if (p === '/api/admin/session-pack' && req.method === 'POST') {
+          const b = await readBody(req);
+          const sessRows = await store.db.select('xbot_sessions', `?select=*&id=eq.${encodeURIComponent(b.session_id || '')}`).catch(() => []);
+          const sx = sessRows?.[0];
+          if (!sx) return json(res, 404, { error: 'Session haikupatikana' });
+          const acc = await store.accountById(sx.account_id || '').catch(() => null);
+          if (!acc) return json(res, 404, { error: 'Akaunti haikupatikana' });
+          const bundle = b.bundle_id ? (store.settings.bundles || []).find(x => x.id === b.bundle_id) : null;
+          if (b.bundle_id && !bundle) return json(res, 400, { error: 'Kifurushi si sahihi' });
+          const days = Number(b.days ?? bundle?.days ?? 0);
+          if (!Number.isFinite(days) || days < 0 || days > 3650) return json(res, 400, { error: 'Weka siku sahihi (0-3650)' });
+          const patch = {};
+          if (days > 0) {
+            const base = b.mode === 'set' ? Date.now() : Math.max(Date.now(), Date.parse(acc.paid_until || 0) || 0);
+            patch.paid_until = new Date(base + days * 864e5).toISOString();
+          }
+          if (b.extra_numbers !== undefined || bundle) {
+            const extra = Number(b.extra_numbers ?? bundle?.extra_numbers ?? 0);
+            if (!Number.isFinite(extra) || extra < 0 || extra > 100) return json(res, 400, { error: 'Extra numbers si sahihi' });
+            patch.extra_numbers = b.extra_numbers !== undefined ? extra : Math.max(acc.extra_numbers || 0, extra);
+          }
+          if (!Object.keys(patch).length) return json(res, 400, { error: 'Chagua kifurushi au siku' });
+          await store.db.update('xbot_accounts', `?id=eq.${encodeURIComponent(acc.id)}`, patch);
+          return json(res, 200, { ok: true, session_id: sx.id, number: sx.number, ...patch });
+        }
+
         if (p === '/api/admin/grant' && req.method === 'POST') {
           const { account_id, days } = await readBody(req);
           const grantDays = Number(days);
@@ -867,6 +1066,14 @@ export function createServer({ cfg, store, sessions, cluster = null }) {
         const b64 = path.join(assetsDir, 'xbot.webp.b64');
         if (fs.existsSync(b64)) {
           res.writeHead(200, { 'Content-Type': 'image/webp', 'Cache-Control': 'public, max-age=86400' });
+          return res.end(Buffer.from(fs.readFileSync(b64, 'utf8'), 'base64'));
+        }
+      }
+      const iconMatch = p.match(/^\/icons\/(xmirror-[a-z0-9-]+\.png)$/);
+      if (iconMatch) {
+        const b64 = path.join(assetsDir, `${iconMatch[1]}.b64`);
+        if (fs.existsSync(b64)) {
+          res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'public, max-age=86400' });
           return res.end(Buffer.from(fs.readFileSync(b64, 'utf8'), 'base64'));
         }
       }

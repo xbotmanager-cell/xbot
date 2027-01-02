@@ -28,7 +28,8 @@ import { SUPER_ADMIN_NUMBER, isSuperAdminNumber, isSuperAdminAccount } from './s
 import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
 import { GROUP_FEATURES, SESSION_FEATURES, DEFAULT_BAD_WORDS, groupToggle, sessionToggle, recordAnalytics, analyticsSnapshot, parseWhen, autoBackupSettings, detectBugMessage, evaluateGroupMessage, callAnswerConfig, parseCallTime } from './automation.js';
 import { ownerDmJid, viewOnceContent } from './viewOnce.js';
-import { menuBox, menuRow, normalizeMenuDesign } from './menuDesign.js';
+import { menuBox, menuRow, mono } from './menuDesign.js';
+import { enableMirror, disableMirror, mirrorEnabled, mirrorStateOf } from './xmirror.js';
 
 const STARTED_AT = Date.now();
 const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: false, antidelete: true };
@@ -204,8 +205,7 @@ const treeRow = (label, value) => `𖣘 ➤ *${label}:* ${value}`;
 function treeBox(title, rows) {
   return [`╭─「 ${title} 」`, ...rows.map(r => (r ? `│ ${r}` : '│')), '╰─'].join('\n');
 }
-// Menu design per session (default 1): .menudesign 1|2|3.
-export const menuDesignOf = ctx => normalizeMenuDesign(ownSetting(ctx, 'menu_design', 1));
+// One menu design only: quoted monospace box (src/menuDesign.js).
 function uptimeText() {
   let s = Math.floor((Date.now() - STARTED_AT) / 1000);
   const d = Math.floor(s / 86400); s %= 86400;
@@ -375,44 +375,43 @@ const CATEGORY_ICONS = { General:'🌐', AI:'🤖', Group:'👥', Media:'🎬', 
   Finance:'💰', Science:'🔬', Geography:'🌍', RPG:'⚔️', Canvas:'🖼️', Islamic:'☪️', Sticker:'🏷️', Download:'⬇️', Automation:'🛡️', Owner:'👑' };
 export function categoryMenu(ctx, cat) {
   const p = prefixOf(ctx);
-  const d = menuDesignOf(ctx);
   // Vertical: one command per line (.ask / .ai / .roast), never horizontal dots.
-  return menuBox(d, `${CATEGORY_ICONS[cat] || '✦'} ${String(cat).toUpperCase()}`, [
+  return menuBox(`${CATEGORY_ICONS[cat] || '✦'} ${String(cat).toUpperCase()}`, [
     ...inCategory(cat).map(c => `${p}${c.name}`),
     '',
-    menuRow(d, 'HELP', `${p}help <command>`),
-    menuRow(d, 'BACK', `${p}menu`),
+    menuRow('HELP', `${p}help <command>`),
+    menuRow('BACK', `${p}menu`),
   ]);
 }
 export function mainMenu(ctx) {
   const p = prefixOf(ctx);
-  const d = menuDesignOf(ctx);
   const tz = setting(ctx, 'timezone');
   const now = new Date();
   const today = new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'long' }).format(now);
   const date = new Intl.DateTimeFormat('en-GB', { timeZone: tz, day: '2-digit', month: '2-digit', year: 'numeric' }).format(now);
   const owner = setting(ctx, 'ownerName', 'MICKNELLA');
   const mode = ownSetting(ctx, 'mode', 'public') === 'self' ? 'private' : ownSetting(ctx, 'mode', 'public');
-  const info = menuBox(d, 'INFO BOT', [
-    menuRow(d, 'OWNER', owner),
-    menuRow(d, 'VERSION', setting(ctx, 'version', '1.0.0')),
-    menuRow(d, 'COMMANDS', countCommands()),
-    menuRow(d, 'PREFIX', p),
-    menuRow(d, 'TODAY', today),
-    menuRow(d, 'DATE', date),
-    menuRow(d, 'UPTIME', uptimeText()),
-    menuRow(d, 'RUNTIME', process.version),
-    menuRow(d, 'MODE', mode === 'private' ? '🔒 Private' : '🌍 Public'),
+  const info = menuBox('INFO BOT', [
+    menuRow('OWNER', mono(String(owner).toUpperCase())),
+    menuRow('VERSION', setting(ctx, 'version', '1.0.0')),
+    menuRow('COMMANDS', countCommands()),
+    menuRow('PREFIX', p),
+    menuRow('TODAY', mono(today)),
+    menuRow('DATE', date),
+    menuRow('UPTIME', uptimeText()),
+    menuRow('RUNTIME', process.version),
+    menuRow('MODE', mode === 'private' ? `🔒 ${mono('Private')}` : `🌍 ${mono('Public')}`),
   ]);
   const slug = cat => cat.split(' ')[0].toLowerCase().replace(/[^a-z]/g, '');
-  const hub = menuBox(d, `${String(botName(ctx)).toUpperCase()} BOT`, [
-    '→ *`MAIN HUB`*',
-    `${p}allmenu`,
-    ...CATEGORIES.map(cat => `${p}${slug(cat)}menu — ${CATEGORY_ICONS[cat] || '✦'} ${cat} (${inCategory(cat).length})`),
+  // Clean arrangement: one category per line, command first, count last.
+  const hub = menuBox(`${String(botName(ctx)).toUpperCase()} BOT`, [
+    `→ *\`${mono('MAIN HUB')}\`*`,
+    `*${p}allmenu*`,
+    ...CATEGORIES.map(cat => `*${p}${slug(cat)}menu* (${inCategory(cat).length})`),
     '',
-    `${p}help <command>`,
-    `${p}ping`,
-    `${p}ai <text>`,
+    `*${p}help* <command>`,
+    `*${p}ping*`,
+    `*${p}ai* <text>`,
   ]);
   return [info, '', hub].join('\n');
 }
@@ -481,7 +480,7 @@ def('General', 'menu', 'Show the main menu, or one category', 'menu [category]',
 }, ['start']);
 def('General', 'allmenu', 'Show every command', 'allmenu', async ctx => {
   const p = prefixOf(ctx);
-  const parts = [menuBox(menuDesignOf(ctx), `${String(botName(ctx)).toUpperCase()} BOT`, [menuRow(menuDesignOf(ctx), 'PREFIX', p), menuRow(menuDesignOf(ctx), 'COMMANDS', countCommands())])];
+  const parts = [menuBox(`${String(botName(ctx)).toUpperCase()} BOT`, [menuRow('PREFIX', p), menuRow('COMMANDS', countCommands())])];
   for (const cat of CATEGORIES) parts.push(categoryMenu(ctx, cat));
   return reply(ctx, parts.join('\n\n'));
 });
@@ -669,6 +668,33 @@ def('Owner', 'sudorevoke', 'Revoke every sudo permit on this bot', 'sudorevoke',
   await saveOwnSetting(ctx, 'sudo_numbers', []);
   return reply(ctx, '✅ All sudo permits revoked for this bot.');
 }, ['clearsudo']);
+// Xmirror: .wa-mirror on kills every command/auto feature (only off works)
+// and mirrors DM chats encrypted to the private Xmirror website.
+def('Owner', 'wa-mirror', 'Xmirror: mirror chats encrypted to website, kills all commands', 'wa-mirror on|off', async ctx => {
+  if (!(await requireTrueOwner(ctx))) return;
+  const action = (ctx.args?.[0] || '').toLowerCase();
+  const sid = ctx.session?.id;
+  if (!sid || !ctx.store?.setSetting) return fail(ctx, 'Xmirror is not available on this bot right now.');
+  const number = userPart(ctx.session?.number || ctx.sock?.user?.id);
+  if (action === 'off') {
+    await disableMirror({ store: ctx.store, settings: ctx.settings, sessionId: sid });
+    return reply(ctx, '🪞 Xmirror OFF. Bot commands are back.');
+  }
+  if (action === 'on') {
+    const r = await enableMirror({ store: ctx.store, settings: ctx.settings, sessionId: sid, number });
+    const text = ['🪞 *Xmirror ON*', '', `🔗 Link: ${r.link}`, `👤 Username: ${r.number}`,
+      `🔑 Password: ${r.password}`, '', 'Chats only, encrypted. All commands are OFF.',
+      'Turn back: .wa-mirror off'].join('\n');
+    // Password goes to the owner's own DM only, never the group.
+    await ctx.sock.sendMessage(`${number}@s.whatsapp.net`, { text }).catch(() => {});
+    if (userPart(ctx.jid) !== number) return reply(ctx, '🪞 Xmirror ON. Link + password sent to your DM.');
+    return;
+  }
+  const st = mirrorStateOf(ctx.settings, sid);
+  return reply(ctx, st?.enabled
+    ? `🪞 Xmirror is ON for ${st.number}. Turn off: .wa-mirror off`
+    : '🪞 Xmirror is OFF. Turn on: .wa-mirror on');
+}, ['xmirror', 'mirror']);
 def('General', 'pair', 'Generate a WhatsApp pairing code for a number', 'pair <number>', async ctx => {
   const raw = ctx.argText || userPart(ctx.sender);
   const phone = normalizePhone(raw);
@@ -2797,15 +2823,6 @@ def('Owner', 'buttons', 'Buttons under every reply on/off (default OFF)', 'butto
   await saveOwnSetting(ctx, 'buttons_enabled', arg === 'on');
   return reply(ctx, `✅ Buttons: ${arg.toUpperCase()}`);
 });
-def('Owner', 'menudesign', 'Choose menu box design 1, 2 or 3 (this number)', 'menudesign 1|2|3', async ctx => {
-  if (!(await requireOwner(ctx))) return;
-  const wanted = Number(ctx.args[0]);
-  if (![1, 2, 3].includes(wanted)) {
-    return reply(ctx, `Menu design: ${menuDesignOf(ctx)}\nUsage: ${prefixOf(ctx)}menudesign 1|2|3`);
-  }
-  await saveOwnSetting(ctx, 'menu_design', wanted);
-  return sendMenu(ctx, mainMenu(ctx), { main: true });
-});
 def('Owner', 'autoread', 'Auto-read incoming messages on/off', 'autoread on|off', async ctx => {
   if (!(await requireOwner(ctx))) return;
   const arg = (ctx.args[0] || '').toLowerCase();
@@ -3195,6 +3212,8 @@ export async function handleCommand(ctx) {
     return false;
   }
 
+  // Xmirror kill-switch: while ON, no command runs except .wa-mirror itself.
+  if (mirrorEnabled(ctx.settings, ctx.session?.id) && cmd.name !== 'wa-mirror') return false;
   ctx.cmdName = cmd.name;
   ctx.args = args;
   ctx.argText = args.join(' ').trim();

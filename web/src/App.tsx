@@ -13,6 +13,7 @@ import { ReceiptPage } from './pages/ReceiptPage';
 import { NotificationsPage } from './pages/NotificationsPage';
 import { GamesPage } from './pages/GamesPage';
 import { AdminPage } from './pages/AdminPage';
+import { MirrorPage } from './pages/MirrorPage';
 
 export function App() {
   return (
@@ -22,6 +23,11 @@ export function App() {
           {/* Private Admin Console — exact case-sensitive entry /Xbot */}
           <Route path="/Xbot" element={<AdminPage />} />
           <Route path="/Xbot/:section" element={<AdminPage />} />
+
+          {/* Xmirror — private encrypted WhatsApp Mirror, standalone */}
+          <Route path="/wa-mirror" element={<Navigate to="/" replace />} />
+          <Route path="/wa-mirror/:number" element={<MirrorPage />} />
+          <Route path="/wa-mirror/:number/" element={<MirrorPage />} />
 
           {/* Hide generic /admin probe */}
           <Route path="/admin" element={<Navigate to="/" replace />} />

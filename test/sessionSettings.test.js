@@ -73,7 +73,7 @@ test('one session changing prefix/buttons/mode/ban/name does not change another'
   // B's menu is plain XBOT (no buttons, no AlphaBot); A's is buttons.
   const bMenu = ctx('.menu', settings, B);
   await handleCommand(bMenu);
-  assert.ok(lastText(bMenu).includes('INFO BOT'));
+  assert.ok(lastText(bMenu).includes('𝙸𝙽𝙵𝙾 𝙱𝙾𝚃'));
   assert.ok(!lastText(bMenu).includes('AlphaBot'));
   assert.equal(bMenu.sock.sent[0].content.list, undefined);
   const aMenu = ctx('!menu', settings, A);

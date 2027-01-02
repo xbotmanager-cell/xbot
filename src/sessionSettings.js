@@ -7,7 +7,7 @@
 //                               mode, banned_numbers, owner_numbers,
 //                               bad_words, warn_limit, flood_limit,
 //                               spam_limit, tag_limit, autoreact_emoji,
-//                               away_text, anticall_text, auto_bio_text, menu_design } }
+//                               away_text, anticall_text, auto_bio_text } }
 //   session_toggles           { [sessionId]: { antidelete, autoread,
 //                               callanswer, forward, ... } }
 //   session_branding          { [sessionId]: { bot_name, menu_image_b64 } }

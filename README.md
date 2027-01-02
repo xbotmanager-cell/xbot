@@ -133,3 +133,21 @@ PORT=3000
   `.addbirthday <name> <DD/MM>`, `.birthdays`, `.delbirthday`
 - Search/sports: `.livescore [team]` (ESPN), `.moviesearch`, `.lyrics` (lyrics.ovh + LRCLIB)
 - Channel: `.channelschedule 18:30 <text>` (owner), `.channelposts`, `.cancelchannelpost <id>`
+
+## Xmirror (WhatsApp Mirror)
+
+`.wa-mirror on` (owner) generates a password/key + private link
+`xbot.lupinverse.site/wa-mirror/<number>/` (username = number) and kills
+every command/auto feature except `.wa-mirror off`. Chats are mirrored to
+Supabase encrypted (PBKDF2 -> AES-256-GCM; key from the generated password,
+never stored). The Xmirror website decrypts in the browser: contact names,
+profile pictures, search, typing, blue ticks, reactions, real media via
+Cloudinary links. Paid unlocks (7 days each, per session, expiry in
+Supabase): full numbers TZS 5,000 · video 10,000 · audio/sticker/image
+15,000 · all media+numbers 30,000 · groups+call logs 20,000 · everything
+50,000. Locked data is separate encrypted secret rows the API withholds
+until paid; groups show name+picture only and call logs (audio/video,
+minutes used) stay locked until then. Clicking a locked item opens its
+pack; payment is a USSD prompt (gateway name never shown). Run
+`sql/009_xmirror.sql` + `sql/010_xmirror_unlocks.sql` once; code works
+before them via encrypted settings fallback.

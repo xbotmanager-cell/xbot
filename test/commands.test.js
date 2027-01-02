@@ -87,17 +87,17 @@ test('menu uses rounded box, bot name and categories; allmenu lists commands', a
   const sock = mockSock();
   assert.equal(await handleCommand(makeCtx('.menu', { sock })), true);
   const menu = lastText(sock);
-  assert.match(menu, /╭┈〔 \*INFO BOT\* 〕/);
+  assert.match(menu, /> ╭┈〔 \*𝙸𝙽𝙵𝙾 𝙱𝙾𝚃\* 〕/);
   assert.match(menu, /╰┄┄┄┄┄┄┄┄┄┄┄┄┄〩/);
-  assert.match(menu, /\*OWNER:\* MICKNELLA/);
-  assert.match(menu, /\*VERSION:\*/);
-  assert.match(menu, new RegExp(`\\*COMMANDS:\\* ${countCommands()}`));
-  assert.match(menu, /\*PREFIX:\* \./);
-  assert.match(menu, /\*TODAY:\* (Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)/);
-  assert.match(menu, /\*DATE:\* \d{2}\/\d{2}\/\d{4}/);
-  assert.match(menu, /\*UPTIME:\*/);
-  assert.match(menu, /\*RUNTIME:\* v\d+/);
-  assert.match(menu, /Group/);
+  assert.match(menu, /\*𝙾𝚆𝙽𝙴𝚁:\* 𝙼𝙸𝙲𝙺𝙽𝙴𝙻𝙻𝙰/);
+  assert.match(menu, /\*𝚅𝙴𝚁𝚂𝙸𝙾𝙽:\*/);
+  assert.match(menu, new RegExp(`\\*𝙲𝙾𝙼𝙼𝙰𝙽𝙳𝚂:\\* ${countCommands()}`));
+  assert.match(menu, /\*𝙿𝚁𝙴𝙵𝙸𝚇:\* \./);
+  assert.match(menu, /\*𝚃𝙾𝙳𝙰𝚈:\* \S+/);
+  assert.match(menu, /\*𝙳𝙰𝚃𝙴:\* \d{2}\/\d{2}\/\d{4}/);
+  assert.match(menu, /\*ᴜᴘᴛɪᴍᴇ:\*/);
+  assert.match(menu, /\*𝚁𝚄𝙽𝚃𝙸𝙼𝙴:\* v\d+/);
+  assert.match(menu, /groupmenu/);
   assert.doesNotMatch(menu, /Follow our channel/);
   assert.doesNotMatch(menu, /whatsapp\.com\/channel/);
   // Buttons ON (makeCtx default): ONE list message only — no plain
@@ -109,7 +109,7 @@ test('menu uses rounded box, bot name and categories; allmenu lists commands', a
   assert.equal(sock.sent[0].content.contextInfo.forwardingScore, 999);
   const list = sock.sent.at(-1).content.list;
   assert.ok(list, 'main menu sends category list');
-  assert.match(list.body, /INFO BOT/, 'list body carries the full menu text');
+  assert.match(list.body, /𝙸𝙽𝙵𝙾 𝙱𝙾𝚃/, 'list body carries the full menu text');
   const rows = list.sections.flatMap(sec => sec.rows);
   for (const cat of ['general', 'ai', 'group', 'media', 'fun', 'tools', 'converters', 'math', 'clocks', 'search', 'owner']) {
     assert.ok(rows.some(r => r.id === buttonIdForCommand(`menu ${cat}`)), `list missing ${cat}`);
@@ -432,7 +432,7 @@ test('buttons under every command reply: menu/ping/alive, repeat, copy, open lin
     settings: { prefix: '.', bot_name: 'XBOT', buttons_enabled: false } }));
   assert.equal(sock4.sent.length, 1, 'buttons OFF menu sent once only');
   assert.ok(sock4.sent[0].content.image?.length, 'buttons OFF menu keeps XBOT image');
-  assert.match(sock4.sent[0].content.caption, /INFO BOT/);
+  assert.match(sock4.sent[0].content.caption, /𝙸𝙽𝙵𝙾 𝙱𝙾𝚃/);
   assert.equal(sock4.sent[0].content.list, undefined);
 });
 
@@ -482,8 +482,8 @@ test('Fun and Games are separate categories with correct counts, vertical menus'
   assert.ok(!fun.some(c => games.includes(c)), 'no overlap');
   const ctx = { settings: {}, prefix: '.' };
   const main = mainMenu(ctx);
-  assert.match(main, /\.funmenu — .* Fun \(47\)/);
-  assert.match(main, /\.gamesmenu — .* Games \(29\)/);
+  assert.match(main, /> ┃𖤍│➣ \*\.funmenu\* \(47\)/);
+  assert.match(main, /> ┃𖤍│➣ \*\.gamesmenu\* \(29\)/);
   assert.match(main, /\.funmenu/);
   assert.match(main, /\.gamesmenu/);
   for (const [cat, list] of [['Fun', fun], ['Games', games]]) {

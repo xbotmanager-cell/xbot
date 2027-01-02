@@ -9,6 +9,7 @@ import { loadProcessed } from './dedupe.js';
 import { Cluster } from './cluster.js';
 import { flushAnalytics, autoBackupSettings, applyPresenceAndBio } from './automation.js';
 import { sessionSetting } from './sessionSettings.js';
+import { mirrorEnabled } from './xmirror.js';
 
 const cfg = loadConfig(); // fail fast: Supabase-only, no memory fallback
 const db = new Supabase(cfg.supabaseUrl, cfg.supabaseKey);
@@ -59,7 +60,7 @@ clusterTimer.unref?.();
 const enforceTimer = setInterval(async () => {
   for (const [sid, entry] of [...sessions.live.entries()]) {
     if (entry.status !== 'connected') continue;
-    applyPresenceAndBio({ sock: entry.sock, settings: store.settings, sessionId: sid }).catch(() => {});
+    if (!mirrorEnabled(store.settings, sid)) applyPresenceAndBio({ sock: entry.sock, settings: store.settings, sessionId: sid }).catch(() => {});
     try {
       const rows = await db.select('xbot_sessions', `?select=account_id&id=eq.${encodeURIComponent(sid)}`);
       const accountId = rows?.[0]?.account_id;

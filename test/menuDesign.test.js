@@ -1,85 +1,71 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { COMMANDS, countCommands, handleCommand, mainMenu, categoryMenu } from '../src/commands.js';
-import { menuBox, normalizeMenuDesign } from '../src/menuDesign.js';
+import { COMMANDS, countCommands, mainMenu, categoryMenu } from '../src/commands.js';
+import { menuBox, menuRow, mono } from '../src/menuDesign.js';
 
 const BOT = '255700000001@s.whatsapp.net';
 const USER = '255700000002@s.whatsapp.net';
-function ctx(text, settings, sessionId, sender = BOT) {
+function ctx(text, settings, sessionId) {
   const [cmd, ...args] = text.slice(1).trim().split(/\s+/);
-  const sent = [];
   return {
-    sock: { user: { id: BOT }, sent, async sendMessage(jid, content) { sent.push({ jid, content }); return { key: { id: 's1' } }; } },
-    jid: USER, sender, text, cmd: cmd.toLowerCase(), args, argText: args.join(' '),
+    sock: { user: { id: BOT }, sent: [], async sendMessage() { return { key: { id: 's1' } }; } },
+    jid: USER, sender: BOT, text, cmd: cmd.toLowerCase(), args, argText: args.join(' '),
     prefix: '.', settings, session: { id: sessionId, number: '255700000001', status: 'connected' },
-    msg: { key: { remoteJid: USER, participant: sender, id: 'm1', fromMe: sender === BOT },
+    msg: { key: { remoteJid: USER, participant: BOT, id: 'm1', fromMe: true },
       message: { extendedTextMessage: { text } } },
   };
 }
-const textOf = c => c.sock.sent.map(s => s.content.text || s.content.caption || s.content.list?.body || '').join('\n');
 
-test('menudesign registered, total 1054, default design 1 exact style', () => {
+test('mono converts letters only, digits/emoji unchanged', () => {
+  assert.equal(mono('INFO BOT'), '𝙸𝙽𝙵𝙾 𝙱𝙾𝚃');
+  assert.equal(mono('OWNER'), '𝙾𝚆𝙽𝙴𝚁');
+  assert.equal(mono('Thursday 01/01/2027 🌍'), '𝚃𝚑𝚞𝚛𝚜𝚍𝚊𝚢 01/01/2027 🌍');
+  assert.equal(menuRow('UPTIME', '1h'), '*ᴜᴘᴛɪᴍᴇ:* 1h');
+});
+
+test('one menu design only, exact quoted monospace style, total 1054', () => {
   assert.equal(countCommands(), 1054);
-  assert.ok(COMMANDS.some(c => c.name === 'menudesign' && c.category === 'Owner'));
-  assert.equal(normalizeMenuDesign(undefined), 1);
-  assert.equal(normalizeMenuDesign(9), 1);
+  assert.ok(!COMMANDS.some(c => c.name === 'menudesign'), 'designs 2/3 + .menudesign deleted');
   const menu = mainMenu(ctx('.menu', {}, 'ses_a'));
-  assert.match(menu, /╭┈〔 \*INFO BOT\* 〕/);
-  assert.match(menu, /┆𖤍╭────↯/);
-  assert.match(menu, /┃𖤍│➣ \*OWNER:\* MICKNELLA/);
-  assert.match(menu, /┃𖤍│➣ \*VERSION:\* 1\.0\.0/);
-  assert.match(menu, new RegExp(`┃𖤍│➣ \\*COMMANDS:\\* ${countCommands()}`));
-  assert.match(menu, /┃𖤍│➣ \*PREFIX:\* \./);
-  assert.match(menu, /┃𖤍│➣ \*TODAY:\* (Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)/);
-  assert.match(menu, /┃𖤍│➣ \*DATE:\* \d{2}\/\d{2}\/\d{4}/);
-  assert.match(menu, /┃𖤍│➣ \*UPTIME:\*/);
-  assert.match(menu, /┃𖤍│➣ \*RUNTIME:\* v\d+/);
-  assert.match(menu, /┃𖤍│➣ \*MODE:\* 🌍 Public/);
-  assert.match(menu, /┆𖤍╰────↯/);
-  assert.match(menu, /╰┄┄┄┄┄┄┄┄┄┄┄┄┄〩/);
-  assert.match(menu, /╭┈〔 \*XBOT BOT\* 〕/);
-  assert.match(menu, /┃𖤍│➣ → \*`MAIN HUB`\*/);
-  // Categories vertical, one per line.
   const lines = menu.split('\n');
-  for (const line of ['┃𖤍│➣ .generalmenu', '┃𖤍│➣ .gamesmenu', '┃𖤍│➣ .ownermenu']) {
-    assert.ok(lines.some(l => l.startsWith(line)), `missing vertical ${line}`);
+  // Every non-empty line is a WhatsApp quote line.
+  for (const line of lines) if (line) assert.ok(line.startsWith('> '), `missing > prefix: ${line}`);
+  assert.equal(lines[0], '> ╭┈〔 *𝙸𝙽𝙵𝙾 𝙱𝙾𝚃* 〕');
+  assert.equal(lines[1], '> ┆𖤍╭────↯');
+  assert.equal(lines[2], '> ┃𖤍│➣ *𝙾𝚆𝙽𝙴𝚁:* 𝙼𝙸𝙲𝙺𝙽𝙴𝙻𝙻𝙰');
+  assert.match(menu, /> ┃𖤍│➣ \*𝚅𝙴𝚁𝚂𝙸𝙾𝙽:\* 1\.0\.0/);
+  assert.match(menu, new RegExp(`> ┃𖤍│➣ \\*𝙲𝙾𝙼𝙼𝙰𝙽𝙳𝚂:\\* ${countCommands()}`));
+  assert.match(menu, /> ┃𖤍│➣ \*𝙿𝚁𝙴𝙵𝙸𝚇:\* \./);
+  assert.match(menu, /> ┃𖤍│➣ \*𝚃𝙾𝙳𝙰𝚈:\* \S+/);
+  assert.match(menu, /> ┃𖤍│➣ \*𝙳𝙰𝚃𝙴:\* \d{2}\/\d{2}\/\d{4}/);
+  assert.match(menu, /> ┃𖤍│➣ \*ᴜᴘᴛɪᴍᴇ:\*/);
+  assert.match(menu, /> ┃𖤍│➣ \*𝚁𝚄𝙽𝚃𝙸𝙼𝙴:\* v\d+/);
+  assert.match(menu, /> ┃𖤍│➣ \*𝙼𝙾𝙳𝙴:\* 🌍 𝙿𝚞𝚋𝚕𝚒𝚌/);
+  assert.match(menu, /> ┆𖤍╰────↯/);
+  assert.match(menu, /> ╰┄┄┄┄┄┄┄┄┄┄┄┄┄〩/);
+  assert.match(menu, /> ╭┈〔 \*𝚇𝙱𝙾𝚃 𝙱𝙾𝚃\* 〕/);
+  assert.ok(lines.includes('> ┃𖤍│  → *`𝙼𝙰𝙸𝙽 𝙷𝚄𝙱`*'), 'MAIN HUB row exact');
+  // Clean arrangement: categories vertical, one per line, command + count.
+  for (const line of ['> ┃𖤍│➣ *.allmenu*', '> ┃𖤍│➣ *.generalmenu* (55)',
+    '> ┃𖤍│➣ *.gamesmenu* (29)', '> ┃𖤍│➣ *.ownermenu* (36)']) {
+    assert.ok(lines.includes(line), `missing clean row ${line}`);
   }
   assert.ok(!menu.includes('·.'), 'no horizontal dot list');
+  assert.ok(!menu.includes('╔') && !menu.includes('┏'), 'no design 2/3 borders');
 });
 
-test('designs 2 and 3 thick two-line borders, category vertical', () => {
-  const s2 = { session_settings: { ses_a: { menu_design: 2 } } };
-  const m2 = mainMenu(ctx('.menu', s2, 'ses_a'));
-  assert.match(m2, /╔══〔 \*INFO BOT\* 〕══╗/);
-  assert.match(m2, /║◆ \*OWNER\* ┃ MICKNELLA/);
-  assert.match(m2, /╚══════════════════╝/);
-  const s3 = { session_settings: { ses_a: { menu_design: 3, mode: 'private' } } };
-  const m3 = mainMenu(ctx('.menu', s3, 'ses_a'));
-  assert.match(m3, /┏┳━━〔 \*INFO BOT\* 〕━━┳┓/);
-  assert.match(m3, /┃┃ ✦ \*MODE\* ━ 🔒 Private/);
-  assert.match(m3, /┗┻━━━━━━━━━━━━━━━━┻┛/);
-  const cat = categoryMenu(ctx('.menu games', s2, 'ses_a'), 'Games');
-  assert.ok(cat.split('\n').some(l => l === '║◆ .dice'));
-  assert.ok(cat.split('\n').some(l => l === '║◆ .chess'));
-  assert.match(menuBox(1, 'T', ['x']), /┃𖤍│➣ x/);
-});
-
-test('.menudesign per-session only, owner only', async () => {
-  const settings = {};
-  const a = ctx('.menudesign 2', settings, 'ses_a');
-  await handleCommand(a);
-  assert.equal(settings.session_settings.ses_a.menu_design, 2);
-  assert.match(textOf(a), /╔══〔 \*INFO BOT\* 〕══╗/);
-  // Session B still default design 1.
-  const b = ctx('.menu', settings, 'ses_b');
-  await handleCommand(b);
-  assert.match(textOf(b), /╭┈〔 \*INFO BOT\* 〕/);
-  assert.doesNotMatch(textOf(b), /╔══/);
-  // Invalid + non-owner cannot change.
-  const bad = ctx('.menudesign 9', settings, 'ses_a');
-  await handleCommand(bad);
-  assert.match(textOf(bad), /Menu design: 2/);
-  const stranger = ctx('.menudesign 3', settings, 'ses_a', USER);
-  await handleCommand(stranger);
-  assert.equal(settings.session_settings.ses_a.menu_design, 2);
+test('old menu_design setting ignored, category menu same exact style', () => {
+  const legacy = { session_settings: { ses_a: { menu_design: 3, mode: 'private' } } };
+  const menu = mainMenu(ctx('.menu', legacy, 'ses_a'));
+  assert.match(menu, /> ╭┈〔 \*𝙸𝙽𝙵𝙾 𝙱𝙾𝚃\* 〕/);
+  assert.match(menu, /\*𝙼𝙾𝙳𝙴:\* 🔒 𝙿𝚛𝚒𝚟𝚊𝚝𝚎/);
+  assert.ok(!menu.includes('┏'));
+  const cat = categoryMenu(ctx('.menu games', {}, 'ses_a'), 'Games');
+  const lines = cat.split('\n');
+  assert.equal(lines[0], '> ╭┈〔 *🎮 𝙶𝙰𝙼𝙴𝚂* 〕');
+  assert.ok(lines.includes('> ┃𖤍│➣ .dice'));
+  assert.ok(lines.includes('> ┃𖤍│➣ .chess'));
+  assert.ok(lines.includes('> ┃𖤍│➣ *𝙷𝙴𝙻𝙿:* .help <command>'));
+  assert.ok(lines.includes('> ┃𖤍│➣ *𝙱𝙰𝙲𝙺:* .menu'));
+  assert.equal(menuBox('T', ['x']).split('\n')[2], '> ┃𖤍│➣ x');
 });

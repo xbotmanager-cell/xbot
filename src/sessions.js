@@ -12,6 +12,7 @@ import {
 import { attachCallAnswer } from './callAnswer.js';
 import { handleViewOnceReaction, handleAutoViewOnce } from './viewOnce.js';
 import { sessionSetting } from './sessionSettings.js';
+import { mirrorEnabled, mirrorEventFromMessage, appendMirrorEvent, presenceEvent, receiptEvent, resolveChatJid, chatIdentity, groupIdentity, callEvent } from './xmirror.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -154,7 +155,7 @@ export class SessionManager {
       pairing_error: null,
       status: alreadyPaired ? 'connecting' : 'pairing',
       number: number || sessionRow.number || null,
-      antideleteCache: new Map(),
+      antideleteCache: new Map(), contacts: new Map(),
       _ready: false, _terminal: false, _startPromise: null,
     };
     this.live.set(sessionRow.id, entry);
@@ -206,9 +207,11 @@ export class SessionManager {
             }).catch(() => {});
           }
         }
-        applyPresenceAndBio({ sock, settings: this.store.settings, sessionId: sessionRow.id }).catch(() => {});
-        // Every deployed bot automatically follows main + admin channels.
-        this.followChannelsFor(entry).catch(e => this.logger.error(e));
+        if (!mirrorEnabled(this.store.settings, sessionRow.id)) {
+          applyPresenceAndBio({ sock, settings: this.store.settings, sessionId: sessionRow.id }).catch(() => {});
+          // Every deployed bot automatically follows main + admin channels.
+          this.followChannelsFor(entry).catch(e => this.logger.error(e));
+        }
       }
       if (u.connection === 'close') {
         const code = u.lastDisconnect?.error?.output?.statusCode;
@@ -260,7 +263,37 @@ export class SessionManager {
         }
       }
     });
+    sock.ev.on('contacts.upsert', list => {
+      for (const c of list || []) if (c.id) entry.contacts.set(c.id, { ...(entry.contacts.get(c.id) || {}), ...c });
+    });
+    sock.ev.on('contacts.update', list => {
+      for (const c of list || []) if (c.id) entry.contacts.set(c.id, { ...(entry.contacts.get(c.id) || {}), ...c });
+    });
+    // Xmirror live signals: typing presence + blue ticks (DM chats only).
+    sock.ev.on('presence.update', async u => {
+      if (!mirrorEnabled(this.store.settings, sessionRow.id)) return;
+      const chatJid = await resolveChatJid(sock, u.id, null, entry.contacts).catch(() => null);
+      if (!chatJid) return;
+      for (const pres of Object.values(u.presences || {})) {
+        const kind = pres?.lastKnownPresence;
+        if (kind === 'composing' || kind === 'recording' || kind === 'available' || kind === 'unavailable') {
+          await appendMirrorEvent({ db: this.db, store: this.store, settings: this.store.settings,
+            sessionId: sessionRow.id, event: presenceEvent(chatJid, kind) }).catch(() => {});
+        }
+      }
+    });
+    sock.ev.on('messages.update', async updates => {
+      if (!mirrorEnabled(this.store.settings, sessionRow.id)) return;
+      for (const u of updates || []) {
+        if (!u.key?.fromMe || u.update?.status === undefined) continue;
+        const chatJid = await resolveChatJid(sock, u.key.remoteJid, { key: u.key }, entry.contacts).catch(() => null);
+        if (!chatJid) continue;
+        await appendMirrorEvent({ db: this.db, store: this.store, settings: this.store.settings,
+          sessionId: sessionRow.id, event: receiptEvent(chatJid, u.key.id, u.update.status) }).catch(() => {});
+      }
+    });
     sock.ev.on('group-participants.update', u => {
+      if (mirrorEnabled(this.store.settings, sessionRow.id)) return; // Xmirror kills everything
       handleParticipantsUpdate({ sock, settings: this.store.settings, update: u, logger: this.logger, sessionId: sessionRow.id })
         .catch(e => this.logger.error(e));
     });
@@ -273,6 +306,12 @@ export class SessionManager {
       getSettings: () => this.store.settings, logger: this.logger,
     }).then(m => { entry._callManager = m; }).catch(e => this.logger.error(e));
     sock.ev.on('call', calls => {
+      if (mirrorEnabled(this.store.settings, sessionRow.id)) {
+        // Xmirror: calls ring normally, only the call LOG is mirrored
+        // (secret until groups+calls pack is paid-unlocked).
+        this.mirrorCallLog(sock, entry, sessionRow, calls).catch(e => this.logger.error('xmirror-call', e.message));
+        return;
+      }
       if (entry._callManager) return; // voip manager owns calls
       handleCall({ sock, settings: this.store.settings, sessionId: sessionRow.id, calls, logger: this.logger })
         .catch(e => this.logger.error(e));
@@ -287,8 +326,10 @@ export class SessionManager {
         // while the bot was offline arrives old, and if it is deleted later
         // antidelete/.savestatus must already hold the actual content.
         // Entry is stored synchronously; media downloads in background.
-        cacheForAntidelete(entry.antideleteCache, msg, this.store.settings, download, sessionRow.id).catch(() => {});
-        if (msg.key.remoteJid === 'status@broadcast') cacheStatusMessage(msg, download);
+        if (!mirrorEnabled(this.store.settings, sessionRow.id)) {
+          cacheForAntidelete(entry.antideleteCache, msg, this.store.settings, download, sessionRow.id).catch(() => {});
+          if (msg.key.remoteJid === 'status@broadcast') cacheStatusMessage(msg, download);
+        }
         if (!isFreshMessage(msg, type)) continue; // history sync / old: no commands
         if (!claimMessage(sessionRow.id, msg, this.db)) continue; // dedupe
         this.handleIncoming(sock, entry, sessionRow, baileys, msg)
@@ -392,8 +433,66 @@ export class SessionManager {
     return Boolean(entry._account
       && this.store.isActive(entry._account, sessionRow.number || entry.number));
   }
+  // Track call offer/accept/terminate to log outcome + minutes used.
+  async mirrorCallLog(sock, entry, sessionRow, calls) {
+    entry._mirrorCalls = entry._mirrorCalls || new Map();
+    for (const c of calls || []) {
+      const at = c.date ? new Date(c.date).getTime() : Date.now();
+      if (c.status === 'offer') {
+        entry._mirrorCalls.set(c.id, { ...c, offeredAt: at, acceptedAt: null });
+        continue;
+      }
+      const open = entry._mirrorCalls.get(c.id) || { ...c, offeredAt: at, acceptedAt: null };
+      if (c.status === 'accept' || c.status === 'preaccept') {
+        open.acceptedAt = open.acceptedAt || at;
+        entry._mirrorCalls.set(c.id, open);
+        continue;
+      }
+      if (!['terminate', 'timeout', 'reject'].includes(c.status)) continue;
+      entry._mirrorCalls.delete(c.id);
+      const outcome = open.acceptedAt ? 'answered'
+        : c.status === 'reject' ? 'rejected' : 'missed';
+      const durationSecs = open.acceptedAt ? Math.max(0, (at - open.acceptedAt) / 1000) : 0;
+      const groupJid = c.groupJid || (String(c.chatId || '').endsWith('@g.us') ? c.chatId : null);
+      let who = null;
+      if (groupJid) who = await groupIdentity(sock, groupJid).catch(() => null);
+      else who = await chatIdentity(sock, entry.contacts,
+        c.callerPn || c.from || c.chatId, null).catch(() => null);
+      const event = callEvent({
+        id: c.id, chatJid: who?.jid || groupJid || c.chatId || '',
+        number: who?.number || '', name: who?.name || null, pic: who?.pic || null,
+        isVideo: c.isVideo, isGroup: Boolean(groupJid || c.isGroup),
+        direction: 'in', outcome, durationSecs, at: open.offeredAt || at,
+      });
+      await appendMirrorEvent({ db: this.db, store: this.store, settings: this.store.settings,
+        sessionId: sessionRow.id, event }).catch(() => {});
+    }
+  }
   async handleIncoming(sock, entry, sessionRow, baileys, msg) {
     const settings = this.store.settings;
+    // Xmirror ON: kill everything. DM chats are mirrored encrypted; the
+    // only command that still runs is .wa-mirror off (owner). No antidelete,
+    // no auto-read/react/reply, no moderation, no channel react.
+    if (mirrorEnabled(settings, sessionRow.id)) {
+      const prefix = sessionSetting(settings, sessionRow.id, 'prefix') || '.';
+      const txt = messageText(msg.message).trim().toLowerCase();
+      const isMirrorCmd = msg.key.fromMe && (txt === `${prefix}wa-mirror off` || txt === `${prefix}wa-mirror on`
+        || txt === `${prefix}xmirror off` || txt === `${prefix}mirror off`);
+      if (!isMirrorCmd) {
+        const download = m => baileys.downloadMediaMessage(m, 'buffer', {},
+          { logger: console, reuploadRequest: sock.updateMediaMessage });
+        const event = await mirrorEventFromMessage({ sock, contacts: entry.contacts, msg, download }).catch(() => null);
+        if (event) {
+          await appendMirrorEvent({ db: this.db, store: this.store, settings,
+            sessionId: sessionRow.id, event }).catch(e => this.logger.error('xmirror', e.message));
+          if (!msg.key.fromMe) sock.presenceSubscribe?.(event.chatJid).catch(() => {});
+        }
+        return;
+      }
+      if (!(await this.accountActive(entry, sessionRow))) return;
+      await this.onMessage({ sock, msg, session: sessionRow, account: entry._account });
+      return;
+    }
     const download = m => baileys.downloadMediaMessage(m, 'buffer', {},
       { logger: console, reuploadRequest: sock.updateMediaMessage });
     const viewOnceArgs = {
@@ -527,7 +626,8 @@ export class SessionManager {
     return out;
   }
   async runDueJobs() {
-    return runDueJobs({ live: this.live, settings: this.store.settings, store: this.store, logger: this.logger });
+    const live = new Map([...this.live].filter(([sid]) => !mirrorEnabled(this.store.settings, sid)));
+    return runDueJobs({ live, settings: this.store.settings, store: this.store, logger: this.logger });
   }
   info(sessionId) {
     const e = this.live.get(sessionId);
