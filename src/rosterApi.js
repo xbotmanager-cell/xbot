@@ -17,8 +17,12 @@ export function validateSend(b = {}) {
   const text = String(b.text || b.message || b.message_body || '').trim();
   if (!to) throw Object.assign(new Error('Namba si sahihi'), { status: 400 });
   if (!text || text.length > 4096) throw Object.assign(new Error('Ujumbe unahitajika (max 4096)'), { status: 400 });
-  return { to, text, sessionId: b.session_id || null,
-    sessionNumber: b.session_number ? normalizePhone(b.session_number) : null,
+  // Per-supervisor: sender number is REQUIRED. Never fall back to another
+  // supervisor's connected session.
+  const sessionNumber = normalizePhone(b.session_number || b.sender_number || b.from_number || '');
+  if (!sessionNumber) throw Object.assign(new Error(
+    'session_number inahitajika: namba ya supervisor aliyelogin, iliyopairiwa XBOT'), { status: 400, code: 'SESSION_NUMBER_REQUIRED' });
+  return { to, text, sessionId: b.session_id || null, sessionNumber,
     idempotencyKey: String(b.idempotency_key || '').slice(0, 200) || null,
     metadata: (b.metadata && typeof b.metadata === 'object') ? b.metadata : {} };
 }
@@ -35,13 +39,12 @@ export async function fireWebhooks({ settings, apiKey, event, fetchFn = fetch })
       'X-XBOT-Signature': signWebhook(apiKey || '', body) }, body })));
 }
 
-// Find a connected session (by id, by its number, or the only connected one).
+// Find THE connected session for this exact supervisor number only.
 export async function findSession({ sessions, store, sessionId, sessionNumber }) {
   const live = sessions.live || new Map();
-  if (sessionId && live.get(sessionId)?.status === 'connected') return [sessionId, live.get(sessionId)];
   for (const [sid, e] of live) {
     if (e.status !== 'connected') continue;
-    if (!sessionNumber || normalizePhone(e.number || '') === sessionNumber) return [sid, e];
+    if (normalizePhone(e.number || '') === sessionNumber) return [sid, e];
   }
   return [null, null];
 }
@@ -51,7 +54,7 @@ export async function sendViaXbot({ sessions, store, payload }) {
   const sent = store.settings.integration_messages || {};
   if (v.idempotencyKey && sent[v.idempotencyKey]) return { ...sent[v.idempotencyKey], duplicate: true };
   const [sid, entry] = await findSession({ sessions, store, sessionId: v.sessionId, sessionNumber: v.sessionNumber });
-  if (!entry?.sock) throw Object.assign(new Error('XBOT session haijaunganishwa'), { status: 503, code: 'SESSION_OFFLINE' });
+  if (!entry?.sock) throw Object.assign(new Error(`Namba ${v.sessionNumber} haijaunganishwa XBOT. Pair namba yako kwanza: xbot.lupinverse.site/pair`), { status: 503, code: 'SESSION_OFFLINE', session_number: v.sessionNumber });
   const jid = `${v.to}@s.whatsapp.net`;
   const msg = await entry.sock.sendMessage(jid, { text: v.text });
   const record = { id: 'xmsg_' + crypto.randomBytes(8).toString('hex'),
