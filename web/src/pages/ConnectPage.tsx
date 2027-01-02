@@ -8,7 +8,6 @@ import {
   Loader2,
   QrCode,
   RefreshCw,
-  ShieldCheck,
   Smartphone,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
@@ -91,7 +90,7 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
   const requestQrSession = useCallback(async (isAutoRetry = false) => {
     if (!account?.id || qrInFlightRef.current) return;
     if (account.trial_state === 'expired') {
-      setFormError('Muda wa huduma umeisha. Lipia kifurushi kuendelea kuunganisha bot.');
+      setFormError('Muda umeisha.');
       return;
     }
     qrInFlightRef.current = true;
@@ -205,7 +204,7 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
         if (CONNECTED_STATUSES.includes(status)) {
           stopPolling();
           qrRetriesRef.current = 0;
-          toast('Hongera! Bot yako imeunganishwa.');
+          toast('Imeunganishwa ✅');
           await Promise.all([refreshMe(), refreshNotifications(), refreshEvents()]);
         } else if (FAILED_STATUSES.includes(status)) {
           stopPolling();
@@ -248,8 +247,8 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
     if (!detected.digits || !detected.valid) {
       setFormError(
         detected.ambiguous
-          ? 'Anza na alama ya + na code ya nchi (mfano +255 712 345 678 au +44 7700 900077).'
-          : 'Weka namba sahihi ya WhatsApp ya kimataifa (mfano +255 712 345 678).',
+          ? 'Weka +code ya nchi.'
+          : 'Namba si sahihi.',
       );
       return;
     }
@@ -327,21 +326,18 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
           <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-[var(--ink)]">
             Chagua njia ya kuunganisha
           </h2>
-          <p className="text-sm text-[var(--ink-muted)] max-w-2xl">
-            Unganisha namba yako ya WhatsApp kutoka nchi yoyote duniani kwa Pairing Code au kwa ku-scan QR Code moja kwa moja.
-          </p>
         </div>
 
         {account && account.trial_state === 'expired' && (
           <GlassCard className="border-red-500/30 bg-red-500/5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
             <div className="text-sm font-medium text-red-700 dark:text-red-400">
-              Muda wa huduma umeisha. Lipia kifurushi kuendelea kuunganisha bot.
+              Muda umeisha.
             </div>
             <Link
               to="/bundles"
               className="inline-flex items-center justify-center rounded-xl bg-[var(--invert-bg)] px-4 py-2 text-sm font-semibold text-[var(--invert-ink)] whitespace-nowrap"
             >
-              Angalia Vifurushi
+              Lipia
             </Link>
           </GlassCard>
         )}
@@ -356,13 +352,10 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
                   </div>
                   <div className="space-y-1.5">
                     <h3 className="text-xl font-bold text-[var(--ink)]">Pairing Code</h3>
-                    <p className="text-sm text-[var(--ink-muted)] leading-relaxed">
-                      Weka au bandika namba yako ya WhatsApp ya nchi yoyote. Utapata code ya herufi 8 ya kuweka kwenye simu yako.
-                    </p>
                   </div>
                 </div>
                 <div className="flex items-center justify-between pt-4 border-t border-[var(--border)] text-sm font-semibold text-cyan-600 dark:text-cyan-400">
-                  <span>Tumia Pairing Code</span>
+                  <span>Anza</span>
                   <span className="transition-transform group-hover:translate-x-1">→</span>
                 </div>
               </GlassCard>
@@ -378,13 +371,10 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
                   </div>
                   <div className="space-y-1.5">
                     <h3 className="text-xl font-bold text-[var(--ink)]">QR Code</h3>
-                    <p className="text-sm text-[var(--ink-muted)] leading-relaxed">
-                      Scan QR Code mara moja bila kuandika namba yako. QR inajisasisha yenyewe hadi muunganiko ukamilike.
-                    </p>
                   </div>
                 </div>
                 <div className="flex items-center justify-between pt-4 border-t border-[var(--border)] text-sm font-semibold text-violet-600 dark:text-violet-400">
-                  <span>Fungua QR Code</span>
+                  <span>Anza</span>
                   <span className="transition-transform group-hover:translate-x-1">→</span>
                 </div>
               </GlassCard>
@@ -429,25 +419,18 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
             </button>
           )}
         </div>
-
-        <Link
-          to="/bots"
-          className="text-xs font-semibold text-[var(--ink-muted)] hover:text-[var(--ink)]"
-        >
-          Angalia Bot Zangu →
-        </Link>
       </div>
 
       {account && account.trial_state === 'expired' && (
         <GlassCard className="border-red-500/30 bg-red-500/5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div className="text-sm font-medium text-red-700 dark:text-red-400">
-            Muda wa huduma umeisha. Lipia kifurushi kuendelea kuunganisha bot.
+            Muda umeisha.
           </div>
           <Link
             to="/bundles"
             className="inline-flex items-center justify-center rounded-xl bg-[var(--invert-bg)] px-4 py-2 text-sm font-semibold text-[var(--invert-ink)] whitespace-nowrap"
           >
-            Angalia Vifurushi
+            Lipia
           </Link>
         </GlassCard>
       )}
@@ -458,15 +441,12 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
           {activeMethod === 'pairing' ? (
             <form onSubmit={handlePairingSubmit} className="space-y-5">
               <div className="space-y-1">
-                <h2 className="text-xl font-bold text-[var(--ink)]">Unganisha kwa Pairing Code</h2>
-                <p className="text-sm text-[var(--ink-muted)]">
-                  Andika au bandika namba yako ya WhatsApp na code ya nchi (mfano +255 712 345 678 au +44 7700 900077).
-                </p>
+                <h2 className="text-xl font-bold text-[var(--ink)]">Pairing Code</h2>
               </div>
 
               <div className="space-y-2">
                 <label htmlFor="intl-phone" className="block text-sm font-medium text-[var(--ink)]">
-                  Namba ya WhatsApp
+                  Namba
                 </label>
                 <div className="relative">
                   <div className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 flex items-center justify-center w-6">
@@ -505,10 +485,10 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
                       </span>
                     ) : detected.ambiguous ? (
                       <span className="text-amber-600 dark:text-amber-400">
-                        Ongeza code ya nchi (mfano +255 au +44) ili kutambua nchi.
+                        Weka +code ya nchi
                       </span>
                     ) : (
-                      <span className="text-[var(--ink-muted)]">Namba ya kimataifa</span>
+                      <span className="text-[var(--ink-muted)]"></span>
                     )}
 
                     {detected.digits && (
@@ -533,12 +513,12 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
                 {submitting ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Inatengeneza code…
+                    Subiri…
                   </>
                 ) : (
                   <>
                     <KeyRound className="h-4 w-4" />
-                    Tengeneza Pairing Code
+                    Tengeneza Code
                   </>
                 )}
               </Button>
@@ -546,23 +526,9 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
           ) : (
             <div className="space-y-5">
               <div className="space-y-1">
-                <h2 className="text-xl font-bold text-[var(--ink)]">Unganisha kwa QR Code</h2>
-                <p className="text-sm text-[var(--ink-muted)]">
-                  Huhitaji kuandika namba yako. QR Code inatengenezwa na kujisasisha yenyewe hadi utakapounganisha.
-                </p>
+                <h2 className="text-xl font-bold text-[var(--ink)]">QR Code</h2>
               </div>
-
-              <div className="rounded-2xl border border-violet-500/25 bg-violet-500/8 p-4 space-y-2 text-sm text-[var(--ink)]">
-                <div className="flex items-center gap-2 font-semibold text-violet-700 dark:text-violet-300">
-                  <ShieldCheck className="h-4 w-4" />
-                  Usasishaji wa moja kwa moja
-                </div>
-                <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
-                  Kila QR ikifikia mwisho wa muda wake, mpya inatokea hapa mara moja bila kuhitaji ku-refresh ukurasa.
-                </p>
-              </div>
-
-              {formError && (
+{formError && (
                 <div
                   role="alert"
                   className="rounded-xl border border-red-500/25 bg-red-500/10 px-4 py-3 text-sm text-red-700 dark:text-red-400"
@@ -582,22 +548,28 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
                 }}
               >
                 <RefreshCw className={`h-4 w-4 ${qrLoading ? 'animate-spin' : ''}`} />
-                {qrLoading ? 'Inatengeneza QR Code…' : 'Tengeneza QR mpya'}
+                {qrLoading ? 'Subiri…' : 'QR mpya'}
               </Button>
             </div>
           )}
 
-          <div className="pt-4 border-t border-[var(--border)]">
-            <ol className="space-y-2 text-xs text-[var(--ink-muted)] list-decimal pl-5">
-              <li>Fungua WhatsApp → Vifaa vilivyounganishwa → Unganisha kifaa.</li>
-              <li>
-                {activeMethod === 'pairing'
-                  ? 'Chagua "Unganisha kwa namba ya simu" kisha weka code ya herufi 8.'
-                  : 'Elekeza kamera ya simu yako kwenye QR Code iliyopo hapa.'}
+          {/* Steps — vertical, numbered */}
+          <ol className="relative space-y-0 pt-2">
+            {(activeMethod === 'pairing'
+              ? ['Fungua WhatsApp', 'Vifaa vilivyounganishwa', 'Unganisha kifaa', 'Weka code']
+              : ['Fungua WhatsApp', 'Vifaa vilivyounganishwa', 'Scan QR']
+            ).map((step, i, arr) => (
+              <li key={step} className="relative flex items-start gap-3 pb-5 last:pb-0">
+                {i < arr.length - 1 && (
+                  <span aria-hidden className="absolute left-[15px] top-8 bottom-0 w-px bg-gradient-to-b from-cyan-500/50 to-violet-500/20" />
+                )}
+                <span className="relative z-10 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-cyan-500 to-violet-600 text-sm font-bold text-white shadow-md shadow-cyan-500/25 ring-4 ring-[var(--surface-solid)]">
+                  {i + 1}
+                </span>
+                <span className="pt-1.5 text-sm font-medium text-[var(--ink)]">{step}</span>
               </li>
-              <li>Subiri sekunde chache hadi uone uthibitisho wa muunganiko.</li>
-            </ol>
-          </div>
+            ))}
+          </ol>
         </GlassCard>
 
         {/* Right live stage */}
@@ -610,7 +582,7 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
               <div>
                 <StatusText label="Imeunganishwa" tone="ok" />
                 <h2 className="mt-2 text-xl font-bold text-[var(--ink)]">
-                  Bot yako ipo hewani
+                  Imeunganishwa ✅
                 </h2>
                 <p className="mt-1 text-sm text-[var(--ink-muted)] tabular-nums">
                   {pairing.phone ? formatPhone(pairing.phone) : 'Namba yako'}
@@ -656,26 +628,23 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
                   <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
                     <RefreshCw className="h-3.5 w-3.5 animate-spin text-violet-500" />
                     <span>
-                      Inajisasisha yenyewe ({qrAgeSec}s) · Scan sasa kwenye WhatsApp
+                      Scan WhatsApp ({qrAgeSec}s)
                     </span>
                   </div>
                 </>
               ) : qrLoading ? (
                 <div className="space-y-3 py-10">
                   <Loader2 className="h-10 w-10 mx-auto animate-spin text-violet-500" />
-                  <h3 className="text-base font-bold text-[var(--ink)]">Inaandaa QR Code yako…</h3>
-                  <p className="text-xs text-[var(--ink-muted)] max-w-xs">
-                    Subiri sekunde chache wakati muunganiko salama unafunguliwa.
-                  </p>
+                  <h3 className="text-base font-bold text-[var(--ink)]">Subiri…</h3>
                 </div>
               ) : (
                 <div className="space-y-3 max-w-xs py-6">
                   <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-violet-500/12 text-violet-600 dark:text-violet-400 border border-violet-500/20">
                     <QrCode className="h-7 w-7" />
                   </div>
-                  <h3 className="text-base font-bold text-[var(--ink)]">QR Code haipo kwa sasa</h3>
+                  <h3 className="text-base font-bold text-[var(--ink)]">Hakuna QR</h3>
                   <p className="text-xs text-[var(--ink-muted)]">
-                    {pairing?.error || formError || 'Bonyeza hapa chini kutengeneza QR Code mpya.'}
+                    {pairing?.error || formError || 'QR mpya.'}
                   </p>
                 </div>
               )}
@@ -685,10 +654,6 @@ export function ConnectPage({ mode = 'choose' }: { mode?: PairMode }) {
               <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-cyan-500/15 via-blue-500/15 to-violet-500/15 text-cyan-600 dark:text-cyan-400 border border-[var(--border)]">
                 <Smartphone className="h-7 w-7" />
               </div>
-              <h2 className="text-base font-bold text-[var(--ink)]">Tayari kuunganisha</h2>
-              <p className="text-sm text-[var(--ink-muted)]">
-                Weka namba yako ya WhatsApp kisha Pairing Code itatokea hapa mara moja.
-              </p>
             </div>
           ) : (
             <div className="w-full space-y-5 animate-modal-in">

@@ -141,6 +141,11 @@
   padding-left: 2.5rem;
 }
 
+/* Phone input: flag sits left, number must start after it. */
+.xm-input.pl-11 {
+  padding-left: 2.75rem;
+}
+
 .xm-input::placeholder {
   color: var(--ink-faint);
 }
