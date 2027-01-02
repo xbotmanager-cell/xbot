@@ -50,8 +50,15 @@ WhatsApp bot platform: multi-session Baileys bot (1004 commands) + pairing websi
   `src/livecard.js`, own implementation on stock Baileys, no website):
   `.ttt` `.chess` `.connect4` `.2048` `.snake` `.memory` send a playable
   card in chat (WhatsApp Android renders it; iOS/Web do not). `.ttt` also
-  plays with number buttons/text in chat as fallback. `.games` lists them.
+  plays with number buttons/text in chat as fallback. `.livegames` lists them.
   Live rendering unproven until a real phone test.
+- GameX store (`src/gamex.js`, games.lupinverse.site, signed interlock, no
+  key/env): `.games [search|psp|mods]` fetches 50, lists big titles first
+  (GTA, Mortal Kombat, Spider-Man, God Hand, God of War), then PSP & mods,
+  then the rest of the catalog; DLS/PUBG/CODM/eFootball are excluded from
+  the list. Tap a list row to buy (`.buygame <id>`, numbered fallback when
+  buttons are off); `.game`, `.gamelink` (super admin/empowered only),
+  `.empower` / `.unempower` / `.empowered`.
 - Anti + auto automation (`src/automation.js`, toggles per group/session in
   Supabase, run `sql/006_automation.sql` to seed defaults): antilink,
   antisticker/image/video/audio/voice-note/document/GIF/contact/location/
@@ -133,6 +140,19 @@ PORT=3000
   `.addbirthday <name> <DD/MM>`, `.birthdays`, `.delbirthday`
 - Search/sports: `.livescore [team]` (ESPN), `.moviesearch`, `.lyrics` (lyrics.ovh + LRCLIB)
 - Channel: `.channelschedule 18:30 <text>` (owner), `.channelposts`, `.cancelchannelpost <id>`
+
+## NSFW 18+ (adult only, DM only, OFF by default)
+
+`.nsfwmenu` / `.nsfw` show the NSFW menu only after age confirmation:
+`.nsfw on` (= I am 18+, stored per session+user in Supabase
+`session_settings[sessionId].nsfw_confirmed_users`), `.nsfw off` removes it.
+Never works in groups. Commands: `.nsfwwaifu`, `.nsfwneko`, `.nsfwtrap`,
+`.nsfwblowjob` (waifu.pics NSFW anime images), `.nsfwvideo [search]`
+(links only from Pornhub's public webmasters search API, curated search
+links if down; minor/illegal/non-consensual searches refused and results
+filtered), `.nsfwsticker [type]` (image converted to a WebP sticker) and
+`.nsfwpack [type]` / `.nsfwstickerpack` (pack of 5 stickers). Total
+commands: 1072.
 
 ## Xmirror (WhatsApp Mirror)
 

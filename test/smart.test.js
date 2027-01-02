@@ -61,8 +61,8 @@ const withImageSock = async () => {
   return mockSock({ async downloadMediaMessage() { return png; } });
 };
 
-test('smart commands registered, unique, total 1063', () => {
-  assert.equal(countCommands(), 1063);
+test('smart commands registered, unique, total 1072', () => {
+  assert.equal(countCommands(), 1072);
   const names = COMMANDS.map(c => c.name);
   assert.equal(new Set(names).size, names.length);
   for (const n of ['imagine', 'voiceai', 'savestatus', 'checklink', 'shop', 'rpgshop', 'makepdf',

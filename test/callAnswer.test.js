@@ -94,5 +94,5 @@ test('call commands registered, total updated', () => {
   for (const name of ['callanswer', 'setcallsong', 'setcallvideo', 'setcalltext', 'calltime']) {
     assert.ok(COMMANDS.some(c => c.name === name), name);
   }
-  assert.equal(countCommands(), 1063);
+  assert.equal(countCommands(), 1072);
 });

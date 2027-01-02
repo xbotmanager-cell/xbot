@@ -26,8 +26,9 @@ import { normalizePhone } from './phone.js';
 import { sessionSetting, withSessionSetting, groupSetting as groupSettingOf, withGroupSetting, warningKey } from './sessionSettings.js';
 import { SUPER_ADMIN_NUMBER, isSuperAdminNumber, isSuperAdminAccount, isEmpoweredNumber,
   empoweredNumbers, setEmpoweredNumbers, syncEmpoweredFromSettings } from './superAdmin.js';
-import { fetchGames, fetchGame, createOrder, orderStatus, fetchGameLink,
-  empowerOnGamex, fmtPrice, GAMEX_BASE } from './gamex.js';
+import { fetchGames, fetchGame, createOrder, orderStatus, fetchEmpoweredLink,
+  empowerOnGamex, fmtPrice, GAMEX_BASE, rankGames, isPspGame, isModGame,
+  gameTagLabel } from './gamex.js';
 import { HarakaPay, isTzPhone, normalizeTz } from './payments.js';
 import { GROUP_FEATURES, SESSION_FEATURES, DEFAULT_BAD_WORDS, groupToggle, sessionToggle, recordAnalytics, analyticsSnapshot, parseWhen, autoBackupSettings, detectBugMessage, evaluateGroupMessage, callAnswerConfig, parseCallTime } from './automation.js';
 import { ownerDmJid, viewOnceContent } from './viewOnce.js';
@@ -36,7 +37,7 @@ import { enableMirror, disableMirror, mirrorEnabled, mirrorStateOf } from './xmi
 
 const STARTED_AT = Date.now();
 const DEFAULTS = { prefix: '.', bot_name: 'XBOT', owner_name: 'MICKNELLA', version: '1.0.0', site_domain: 'xbot.lupinverse.site', timezone: 'Africa/Dar_es_Salaam', language: 'en', warn_limit: 3, broadcast_limit: 50, buttons_enabled: false, antidelete: true };
-const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun', 'Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'RPG', 'Canvas', 'Islamic', 'Sticker', 'Download', 'Automation', 'GameX', 'Owner'];
+const CATEGORIES = ['General', 'AI', 'Group', 'Media', 'Fun', 'Games', 'Tools', 'Converters', 'Math', 'Clocks', 'Search & Info', 'Sports', 'Anime', 'Text Effects', 'Logo', 'Education', 'Religion', 'Health', 'Finance', 'Science', 'Geography', 'RPG', 'Canvas', 'Islamic', 'Sticker', 'Download', 'Automation', 'GameX', 'NSFW 18+', 'Owner'];
 export { CATEGORIES };
 
 // Ephemeral in-memory state only (live games, stopwatch). Warnings, settings,
@@ -74,6 +75,52 @@ async function saveOwnSetting(ctx, key, value) {
 const botName = ctx => sessionBranding(ctx).bot_name || (ctx.session?.id ? 'XBOT' : setting(ctx, 'botName', 'XBOT'));
 const prefixOf = ctx => ownSetting(ctx, 'prefix') || ctx.prefix || (ctx.session?.id ? '.' : setting(ctx, 'prefix', '.'));
 const isGroup = ctx => String(ctx.jid || '').endsWith('@g.us');
+
+// ---------- NSFW 18+ gate (adult only, DM only, OFF by default) ----------
+// Age confirmation is stored per session AND per user in Supabase
+// xbot_settings: session_settings[sessionId].nsfw_confirmed_users is a
+// { [dmNumber]: true } map. The key is the DM counterpart (ctx.jid), so
+// confirming in one person's DM never enables NSFW for another person,
+// another session, or any group. No entry = not confirmed = disabled.
+export const NSFW_CATEGORY = 'NSFW 18+';
+const nsfwUserKey = ctx => userPart(ctx?.jid) || userPart(ctx?.sender);
+export function nsfwConfirmed(ctx) {
+  const key = nsfwUserKey(ctx || {});
+  if (!key || isGroup(ctx || {})) return false;
+  const map = ownSetting(ctx || {}, 'nsfw_confirmed_users', {});
+  return Boolean(map && typeof map === 'object' && !Array.isArray(map) && map[key] === true);
+}
+async function setNsfwConfirmed(ctx, on) {
+  const key = nsfwUserKey(ctx);
+  const current = ownSetting(ctx, 'nsfw_confirmed_users', {});
+  const map = { ...(current && typeof current === 'object' && !Array.isArray(current) ? current : {}) };
+  if (on) map[key] = true; else delete map[key];
+  await saveOwnSetting(ctx, 'nsfw_confirmed_users', map);
+}
+// Gate prompt in the exact menu design; lists no NSFW commands, only how
+// an adult confirms in DM. Shown instead of the menu until confirmed.
+function nsfwGateText(ctx) {
+  const p = prefixOf(ctx || {});
+  return menuBox('🔞 NSFW 18+', isGroup(ctx || {}) ? [
+    '*DM ONLY*',
+    'NSFW never works in groups.',
+    'Message the bot privately (DM),',
+    `then send ${p}nsfw on to confirm 18+.`,
+  ] : [
+    '*18+ ONLY*',
+    'Confirm first — adults only.',
+    `${p}nsfw on  =  I am 18+`,
+    `${p}nsfw off  =  turn NSFW off`,
+    'DM only — never in groups.',
+  ]);
+}
+// True when the NSFW command may run; otherwise replies why not (group, or
+// 18+ not confirmed yet) and returns false. Checked before any fetch/send.
+async function nsfwGate(ctx) {
+  if (isGroup(ctx)) { await reply(ctx, nsfwGateText(ctx), { noButtons: true }); return false; }
+  if (!nsfwConfirmed(ctx)) { await reply(ctx, nsfwGateText(ctx), { noButtons: true }); return false; }
+  return true;
+}
 
 // Every bot message carries forwarded-from-channel context (unless the
 // connected user turned it off for this session with .forward off)
@@ -375,8 +422,11 @@ const inCategory = cat => COMMANDS.filter(c => c.category === cat);
 const CATEGORY_ICONS = { General:'🌐', AI:'🤖', Group:'👥', Media:'🎬', Fun:'😂', Games:'🎮',
   Tools:'🛠️', Converters:'🔄', Math:'🧮', Clocks:'🕐', 'Search & Info':'🔎', Sports:'⚽',
   Anime:'🌸', 'Text Effects':'✨', Logo:'🎨', Education:'🎓', Religion:'🕌', Health:'❤️',
-  Finance:'💰', Science:'🔬', Geography:'🌍', RPG:'⚔️', Canvas:'🖼️', Islamic:'☪️', Sticker:'🏷️', Download:'⬇️', Automation:'🛡️', GameX:'🕹️', Owner:'👑' };
+  Finance:'💰', Science:'🔬', Geography:'🌍', RPG:'⚔️', Canvas:'🖼️', Islamic:'☪️', Sticker:'🏷️', Download:'⬇️', Automation:'🛡️', GameX:'🕹️', 'NSFW 18+':'🔞', Owner:'👑' };
 export function categoryMenu(ctx, cat) {
+  // NSFW menu is shown only after 18+ confirmation in DM — every route
+  // (.nsfwmenu, .menu nsfw, .help nsfw, .allmenu) goes through here.
+  if (cat === NSFW_CATEGORY && !nsfwConfirmed(ctx || {})) return nsfwGateText(ctx || {});
   const p = prefixOf(ctx);
   // Vertical: one command per line (.ask / .ai / .roast), never horizontal dots.
   return menuBox(`${CATEGORY_ICONS[cat] || '✦'} ${String(cat).toUpperCase()}`, [
@@ -479,6 +529,8 @@ export async function sendMenu(ctx, text, { main = false } = {}) {
 def('General', 'menu', 'Show the main menu, or one category', 'menu [category]', async ctx => {
   const wanted = (ctx.argText || '').toLowerCase();
   const cat = CATEGORIES.find(c => c.toLowerCase() === wanted || c.split(' ')[0].toLowerCase() === wanted || c.toLowerCase().replace(/[^a-z]/g, '') === wanted.replace(/[^a-z]/g, ''));
+  // NSFW: gate prompt only (no menu image/buttons) until 18+ confirmed in DM.
+  if (cat === NSFW_CATEGORY && !nsfwConfirmed(ctx)) return reply(ctx, nsfwGateText(ctx), { noButtons: true });
   return sendMenu(ctx, cat ? categoryMenu(ctx, cat) : mainMenu(ctx), { main: !cat });
 }, ['start']);
 def('General', 'allmenu', 'Show every command', 'allmenu', async ctx => {
@@ -491,9 +543,13 @@ def('General', 'help', 'Explain a command or category', 'help <command|category>
   const q = (ctx.argText || '').toLowerCase().replace(new RegExp(`^\\${prefixOf(ctx)}`), '');
   if (!q) return reply(ctx, mainMenu(ctx));
   const cat = CATEGORIES.find(c => c.toLowerCase() === q || c.split(' ')[0].toLowerCase() === q || c.toLowerCase().replace(/[^a-z]/g, '') === q.replace(/[^a-z]/g, ''));
-  if (cat) return reply(ctx, categoryMenu(ctx, cat));
+  if (cat) return reply(ctx, categoryMenu(ctx, cat), cat === NSFW_CATEGORY ? { noButtons: true } : {});
   const cmd = byName.get(q);
   if (!cmd) return fail(ctx, `No command called "${q}". Try ${prefixOf(ctx)}allmenu`);
+  // NSFW command help is gated too: no descriptions before 18+ DM confirm.
+  if ((cmd.category === NSFW_CATEGORY || cmd.name === 'nsfwmenu') && !nsfwConfirmed(ctx)) {
+    return reply(ctx, nsfwGateText(ctx), { noButtons: true });
+  }
   const p = prefixOf(ctx);
   return reply(ctx, box(`${p}${cmd.name}`, [
     cmd.description, '', `Usage: ${p}${cmd.usage}`, `Category: ${cmd.category}`,
@@ -504,7 +560,15 @@ def('General', 'categories', 'List command categories with counts', 'categories'
   reply(ctx, box(`${botName(ctx)} Categories`, CATEGORIES.map(c => `${c} — ${inCategory(c).length}`))));
 for (const cat of CATEGORIES) {
   const slug = cat.split(' ')[0].toLowerCase().replace(/[^a-z]/g, '');
-  def('General', `${slug}menu`, `Show the ${cat} menu`, `${slug}menu`, ctx => reply(ctx, categoryMenu(ctx, cat)));
+  if (cat === NSFW_CATEGORY) {
+    // .nsfwmenu: same exact menu design, but only after 18+ DM confirm.
+    def('General', 'nsfwmenu', 'Show the NSFW 18+ menu (adults, DM only)', 'nsfwmenu', async ctx => {
+      if (!await nsfwGate(ctx)) return;
+      return reply(ctx, categoryMenu(ctx, cat), { noButtons: true });
+    });
+  } else {
+    def('General', `${slug}menu`, `Show the ${cat} menu`, `${slug}menu`, ctx => reply(ctx, categoryMenu(ctx, cat)));
+  }
 }
 def('General', 'ping', 'Check the bot is responding', 'ping', ctx =>
   reply(ctx, `🏓 Pong!\nUptime: ${uptimeText()} · Commands: ${countCommands()}`));
@@ -3236,33 +3300,64 @@ async function gamexCall(ctx, fn) {
   try { return await fn(); }
   catch (e) { await fail(ctx, e?.message || 'GameX haipatikani sasa. Jaribu tena baadae.'); return undefined; }
 }
-const gameLine = (g, i, p) =>
-  `${i + 1}. *${g.name}* — ${fmtPrice(g.price)}${g.size ? ` · ${g.size}` : ''}\n   Nunua: ${p}buygame ${g.id}`;
-def('GameX', 'games', 'GameX catalog — search and buy games', 'games [search]', async ctx => {
+const gameLine = (g, i, p) => {
+  const tag = gameTagLabel(g);
+  return `${i + 1}. *${g.name}* — ${fmtPrice(g.price)}${g.size ? ` · ${g.size}` : ''}${tag ? ` · ${tag}` : ''}\n   Nunua: ${p}buygame ${g.id}`;
+};
+// .games list: fetch a big pool (50), then rank/filter locally (gamex.js):
+// big titles first (GTA, Mortal Kombat, Spider-Man, God Hand, God of War),
+// PSP & mods next, then the rest of the catalog. DLS/PUBG/CODM/eFootball
+// are excluded from the list. `.games psp` / `.games mods` search the
+// PSP/mod tags in the pool (catalog search may not match tags), keeping
+// big PSP/mod titles first. Buttons ON: tap a list row to buy
+// (.buygame <id>); OFF or list rejected: numbered list with the command.
+def('GameX', 'games', 'GameX catalog — big games first, PSP & mods, tap to buy', 'games [search|psp|mods]', async ctx => {
   const p = prefixOf(ctx);
   const search = (ctx.argText || '').trim();
-  const games = await gamexCall(ctx, () => fetchGames({ search, limit: 10, fetchFn: gamexFetch(ctx) }));
-  if (!games) return;
-  if (!games.length) {
+  const key = search.toLowerCase().replace(/\s+/g, ' ');
+  const pspSearch = /^(psp|psp games?)$/.test(key);
+  const modSearch = /^(mods?|mods? games?)$/.test(key);
+  const bothSearch = /^(psp (and )?mods?|mods? (and )?psp)$/.test(key);
+  const sectionSearch = pspSearch || modSearch || bothSearch;
+  const fetched = await gamexCall(ctx, () => fetchGames({
+    search: sectionSearch ? '' : search, limit: 50, fetchFn: gamexFetch(ctx),
+  }));
+  if (!fetched) return;
+  const pool = pspSearch ? fetched.filter(isPspGame)
+    : modSearch ? fetched.filter(isModGame)
+      : bothSearch ? fetched.filter(g => isPspGame(g) || isModGame(g))
+        : fetched;
+  const sections = rankGames(pool, { limit: 20 });
+  if (!sections.length) {
     return reply(ctx, search
       ? `🎮 Hakuna game iliyopatikana kwa "${search}". Jaribu ${p}games`
-      : '🎮 Hakuna games kwa sasa. Jaribu tena baadae.');
+      : '🎮 Hakuna games kwa sasa. Jaribu tena baadae.', { noButtons: true });
+  }
+  let n = 0;
+  const rows = [];
+  for (const s of sections) {
+    rows.push('', `*${s.title}*`,
+      ...s.games.map(g => `𖣘 ➤ ${gameLine(g, n++, p)}`));
   }
   const body = treeBox(search ? `🕹️ GAMEX — ${search.toUpperCase()}` : '🕹️ GAMEX GAMES', [
-    ...games.flatMap((g, i) => [`𖣘 ➤ ${gameLine(g, i, p)}`]),
+    ...rows,
     '',
     `𖣘 ➤ Tafuta: ${p}games <jina>`,
+    `𖣘 ➤ PSP: ${p}games psp · Mods: ${p}games mods`,
     `𖣘 ➤ Maelezo: ${p}game <jina/id>`,
   ]);
   if (!buttonsEnabled(ctx)) return reply(ctx, body, { noButtons: true });
   const content = { list: {
     title: '🕹️ GameX Games', body,
     footer: 'games.lupinverse.site', buttonText: '🛒 Nunua game',
-    sections: [{ title: 'Games', rows: games.map(g => ({
-      id: buttonIdForCommand(`buygame ${g.id}`),
-      title: `🛒 ${g.name}`.slice(0, 24),
-      description: `${fmtPrice(g.price)}${g.size ? ` · ${g.size}` : ''} — tap to buy`,
-    })) }],
+    sections: sections.map(s => ({ title: s.title, rows: s.games.map(g => {
+      const tag = gameTagLabel(g);
+      return {
+        id: buttonIdForCommand(`buygame ${g.id}`),
+        title: `🛒 ${g.name}`.slice(0, 60),
+        description: `${fmtPrice(g.price)}${g.size ? ` · ${g.size}` : ''}${tag ? ` · ${tag}` : ''} — tap to buy`,
+      };
+    }) })),
   } };
   try { return await sendRaw(ctx, content); }
   catch { return reply(ctx, body, { noButtons: true }); }
@@ -3278,6 +3373,7 @@ def('GameX', 'game', 'GameX game details + Buy button', 'game <name/id>', async 
     `💰 Bei: *${fmtPrice(game.price)}*`,
     ...(game.size ? [`📦 Size: ${game.size}`] : []),
     ...(game.category ? [`🏷️ Category: ${game.category}`] : []),
+    ...(game.views != null ? [`👁️ Views: ${Number(game.views).toLocaleString('en-US')}`] : []),
     ...(game.downloads != null ? [`⬇️ Downloads: ${Number(game.downloads).toLocaleString('en-US')}`] : []),
     ...(game.description ? ['', game.description] : []),
     '', `Nunua: ${p}buygame ${game.id}`,
@@ -3308,7 +3404,7 @@ def('GameX', 'buygame', 'Buy a GameX game — USSD prompt, link after payment', 
   const phone = normalizePhone(rawPhone || buyer);
   if (!phone) return fail(ctx, 'Weka namba sahihi ya kulipia. Mfano: .buygame <id> 0712345678');
   const order = await gamexCall(ctx, () => createOrder(
-    { gameId, phone, buyer }, { fetchFn: gamexFetch(ctx) }));
+    { gameId, phone }, { fetchFn: gamexFetch(ctx) }));
   if (!order) return;
   const title = order.game?.name || `Game ${gameId}`;
   if (order.status === 'paid') {
@@ -3334,7 +3430,7 @@ def('GameX', 'buygame', 'Buy a GameX game — USSD prompt, link after payment', 
   const delayMs = ctx.gamexPollMs ?? 5000;
   for (let i = 0; i < attempts; i++) {
     await sleep(delayMs);
-    const st = await orderStatus(order.id, { fetchFn: gamexFetch(ctx) }).catch(() => null);
+    const st = await orderStatus(order.id, { phone, fetchFn: gamexFetch(ctx) }).catch(() => null);
     if (!st) continue;
     if (st.status === 'paid') {
       return reply(ctx, [
@@ -3360,11 +3456,21 @@ def('GameX', 'gamelink', 'Direct download link (super admin / empowered only)', 
     return reply(ctx, `🔒 Nunua game kwanza ndio upate download link.\n🛒 ${p}buygame ${gameId}\n🕹️ Games zote: ${p}games`,
       { noButtons: true });
   }
-  const link = await gamexCall(ctx, () => fetchGameLink(
-    gameId, userPart(ctx.sender), { fetchFn: gamexFetch(ctx) }));
-  if (link === undefined) return;
-  if (!link) return fail(ctx, 'GameX haijarudisha link kwa game hiyo.');
-  return reply(ctx, `⬇️ Direct link:\n${link}`, { noButtons: true });
+  // No link endpoint on GameX: order with the empowered own number and
+  // it returns status 'completed' with download_url attached.
+  const own = isSuperAdminNumber(userPart(ctx.sender)) ? userPart(ctx.sender)
+    : userPart(ctx.session?.number || ctx.sock?.user?.id);
+  const order = await gamexCall(ctx, () => fetchEmpoweredLink(
+    gameId, own, { fetchFn: gamexFetch(ctx) }));
+  if (!order) return;
+  if (order.status !== 'paid' || !order.downloadUrl) {
+    return fail(ctx, 'GameX haijakamilisha order ya empowered kwa namba hii. '
+      + `Hakikisha namba ime-empoweriwa GameX (${p}empower <number>), kisha jaribu tena.`);
+  }
+  return reply(ctx, [
+    ...(order.game?.name ? [`🕹️ *${order.game.name}*`, ''] : []),
+    `⬇️ Direct link:\n${order.downloadUrl}`,
+  ].join('\n'), { noButtons: true });
 }, ['directlink']);
 // .empower: super admin only. The number becomes super admin unlimited
 // everywhere on XBOT (stored in Supabase xbot_settings) and is mirrored
@@ -3386,7 +3492,7 @@ def('GameX', 'empower', 'Empower a number — super admin unlimited everywhere (
   if (num === SUPER_ADMIN_NUMBER) return reply(ctx, '👑 Hiyo ni super admin tayari.');
   const list = [...new Set([...empoweredNumbers(), num])];
   await saveEmpowered(ctx, list);
-  const synced = await empowerOnGamex(num, 'empower', userPart(ctx.sender),
+  const synced = await empowerOnGamex(num, SUPER_ADMIN_NUMBER,
     { fetchFn: gamexFetch(ctx) }).then(() => true).catch(() => false);
   return reply(ctx, [
     `👑 *+${num} empowered!*`,
@@ -3402,9 +3508,12 @@ def('GameX', 'unempower', 'Remove empowered super admin from a number (super adm
   if (num === SUPER_ADMIN_NUMBER) return fail(ctx, 'Super admin mkuu haondolewi.');
   const list = empoweredNumbers().filter(n => n !== num);
   await saveEmpowered(ctx, list);
-  await empowerOnGamex(num, 'unempower', userPart(ctx.sender),
-    { fetchFn: gamexFetch(ctx) }).catch(() => null);
-  return reply(ctx, `✅ +${num} ameondolewa empowered.`, { mentions: [toJid(num)], noButtons: true });
+  // GameX has no unempower endpoint: removal is XBOT-local only, so the
+  // number may stay empowered on GameX until removed there.
+  return reply(ctx, [
+    `✅ +${num} ameondolewa empowered XBOT.`,
+    '⚠️ GameX: kuondoa empowered bado haisupportiwi — namba inaweza kubaki empowered GameX mpaka iondolewe huko.',
+  ].join('\n'), { mentions: [toJid(num)], noButtons: true });
 });
 def('GameX', 'empowered', 'List empowered super admin numbers (super admin only)', 'empowered', async ctx => {
   if (!isSuperSender(ctx)) return fail(ctx, 'Super admin only.');
@@ -3416,6 +3525,134 @@ def('GameX', 'empowered', 'List empowered super admin numbers (super admin only)
   ]), { noButtons: true });
 }, ['empoweredlist']);
 
+
+// ---------- NSFW 18+ (adult only, DM only, OFF by default) ----------
+// Pics/stickers: waifu.pics public NSFW anime endpoints only (waifu, neko,
+// trap, blowjob) — animated adult art, no real people, no other categories.
+// Video: links only, from Pornhub's public webmasters search API (legal
+// adult tube), with curated search links if the API is down. Searches or
+// results suggesting minors, illegal or non-consensual content are refused
+// / filtered out. Every command checks nsfwGate() before any fetch/send.
+const NSFW_TYPES = ['waifu', 'neko', 'trap', 'blowjob'];
+const NSFW_BLOCKED = /\b(child|children|kid|kids|minor|minors|underage|preteen|toddler|infant|teen|teens|teenager|teenagers|loli|lolita|shota|school|schoolgirl|schoolboy|young|little|rape|raped|forced|nonconsensual|non-consensual|unconscious|sleeping|hidden cam|spy cam|revenge|leaked|incest|sister|brother|mother|father|daughter|son|stepmom|stepdad|stepsister|stepbrother|family|bestiality|zoophilia|animal)\b/i;
+export const nsfwSearchBlocked = text => NSFW_BLOCKED.test(String(text || ''));
+const nsfwTypeOf = ctx => {
+  const t = String(ctx.args?.[0] || 'waifu').toLowerCase();
+  return NSFW_TYPES.includes(t) ? t : null;
+};
+// Only accept image URLs served by waifu.pics itself (no arbitrary hosts).
+function nsfwImageUrlOk(url) {
+  try {
+    const u = new URL(String(url || ''));
+    return u.protocol === 'https:' && (u.hostname === 'i.waifu.pics' || u.hostname.endsWith('.waifu.pics'));
+  } catch { return false; }
+}
+async function nsfwImageUrl(type) {
+  const d = await fetchJson(`https://api.waifu.pics/nsfw/${type}`);
+  if (!nsfwImageUrlOk(d?.url)) throw new Error('bad image url');
+  return d.url;
+}
+async function nsfwImageUrls(type, count) {
+  const urls = [];
+  try {
+    const d = await fetchJson(`https://api.waifu.pics/many/nsfw/${type}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ exclude: [] }),
+    });
+    for (const u of d?.files || []) if (nsfwImageUrlOk(u) && !urls.includes(u)) urls.push(u);
+  } catch { /* fall through to single-image endpoint */ }
+  for (let tries = 0; urls.length < count && tries < count + 3; tries++) {
+    const u = await nsfwImageUrl(type).catch(() => null);
+    if (u && !urls.includes(u)) urls.push(u);
+  }
+  if (!urls.length) throw new Error('no images');
+  return urls.slice(0, count);
+}
+async function nsfwStickerBuffer(url) {
+  const res = await fetchWithTimeout(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const type = res.headers?.get?.('content-type') || '';
+  if (type && !type.startsWith('image/')) throw new Error('not an image');
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (!buf.length || buf.length > 10 * 1024 * 1024) throw new Error('bad image size');
+  return toStickerBuffer(buf); // existing sticker helper (sharp -> WebP)
+}
+
+def(NSFW_CATEGORY, 'nsfw', 'NSFW 18+ on/off and menu (adults, DM only)', 'nsfw [on|off]', async ctx => {
+  const arg = String(ctx.args?.[0] || '').toLowerCase();
+  if (isGroup(ctx)) return reply(ctx, nsfwGateText(ctx), { noButtons: true });
+  if (arg === 'on') {
+    await setNsfwConfirmed(ctx, true); // ".nsfw on" = I am 18+
+    return reply(ctx, `✅ 18+ confirmed — NSFW is ON (DM only). Turn it off anytime: ${prefixOf(ctx)}nsfw off\n\n${categoryMenu(ctx, NSFW_CATEGORY)}`, { noButtons: true });
+  }
+  if (arg === 'off') {
+    await setNsfwConfirmed(ctx, false);
+    return reply(ctx, '✅ NSFW is OFF. 18+ confirmation removed for this DM.', { noButtons: true });
+  }
+  if (arg) return usage(ctx, 'nsfw [on|off]  —  on = I am 18+');
+  if (!await nsfwGate(ctx)) return;
+  return reply(ctx, categoryMenu(ctx, NSFW_CATEGORY), { noButtons: true });
+});
+for (const type of NSFW_TYPES) {
+  def(NSFW_CATEGORY, `nsfw${type}`, `Adult anime ${type} image (18+, DM only)`, `nsfw${type}`, async ctx => {
+    if (!await nsfwGate(ctx)) return;
+    return api(ctx, `NSFW ${type} image`, async () =>
+      reply(ctx, `🔞 NSFW ${type} (18+)`, { image: { url: await nsfwImageUrl(type) }, noButtons: true }));
+  });
+}
+def(NSFW_CATEGORY, 'nsfwvideo', 'Adult video links from a legal tube site (18+, DM only)', 'nsfwvideo [search]', async ctx => {
+  if (!await nsfwGate(ctx)) return;
+  const query = String(ctx.argText || '').trim().slice(0, 80) || 'hentai';
+  if (nsfwSearchBlocked(query)) {
+    return fail(ctx, 'That search is not allowed. Adults only — no minors, illegal or non-consensual content.');
+  }
+  const curated = () => reply(ctx, box('🔞 NSFW Videos (18+)', [
+    `Search: ${query}`, '',
+    `1. Pornhub search\nhttps://www.pornhub.com/video/search?search=${encodeURIComponent(query)}`,
+    `2. XVideos search\nhttps://www.xvideos.com/?k=${encodeURIComponent(query)}`,
+  ]), { noButtons: true });
+  try {
+    const d = await fetchJson(`https://www.pornhub.com/webmasters/search?search=${encodeURIComponent(query)}&ordering=mostviewed&period=alltime&thumbsize=medium`);
+    const videos = (d?.videos || []).filter(v => {
+      if (!v?.title || !v?.url || nsfwSearchBlocked(`${v.title} ${(v.tags || []).join(' ')} ${(v.categories || []).join(' ')}`)) return false;
+      try {
+        const u = new URL(v.url);
+        return u.protocol === 'https:' && (u.hostname === 'www.pornhub.com' || u.hostname === 'pornhub.com')
+          && u.pathname === '/view_video.php' && Boolean(u.searchParams.get('viewkey'));
+      } catch { return false; }
+    }).slice(0, 5);
+    if (!videos.length) return curated();
+    return reply(ctx, box('🔞 NSFW Videos (18+)', [
+      `Search: ${query}`, '',
+      ...videos.flatMap((v, i) => [
+        `${i + 1}. ${String(v.title).replace(/\s+/g, ' ').slice(0, 90)}${v.duration ? ` (${v.duration})` : ''}`,
+        v.url,
+      ]),
+    ]), { noButtons: true });
+  } catch { return curated(); } // API down: curated legal search links only
+}, ['nsfwvideos']);
+def(NSFW_CATEGORY, 'nsfwsticker', 'Adult anime image as a sticker (18+, DM only)', 'nsfwsticker [waifu|neko|trap|blowjob]', async ctx => {
+  if (!await nsfwGate(ctx)) return;
+  const type = nsfwTypeOf(ctx);
+  if (!type) return usage(ctx, 'nsfwsticker [waifu|neko|trap|blowjob]');
+  return api(ctx, 'NSFW sticker', async () =>
+    send(ctx, { sticker: await nsfwStickerBuffer(await nsfwImageUrl(type)), noButtons: true }));
+});
+def(NSFW_CATEGORY, 'nsfwpack', 'Pack of 5 adult anime stickers (18+, DM only)', 'nsfwpack [waifu|neko|trap|blowjob]', async ctx => {
+  if (!await nsfwGate(ctx)) return;
+  const type = nsfwTypeOf(ctx);
+  if (!type) return usage(ctx, 'nsfwpack [waifu|neko|trap|blowjob]');
+  return api(ctx, 'NSFW sticker pack', async () => {
+    const stickers = [];
+    for (const url of await nsfwImageUrls(type, 5)) {
+      const sticker = await nsfwStickerBuffer(url).catch(() => null);
+      if (sticker) stickers.push(sticker);
+    }
+    if (!stickers.length) throw new Error('no stickers');
+    await reply(ctx, `🔞 NSFW sticker pack (${stickers.length} stickers)…`, { noButtons: true });
+    for (const sticker of stickers) await send(ctx, { sticker, noButtons: true });
+  });
+}, ['nsfwstickerpack']);
 
 // ---------- extra categories (Sports/Anime/Text Effects/Logo/Education/
 // Religion/Health/Finance/Science/Geography) ----------
